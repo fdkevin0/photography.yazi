@@ -1,29 +1,17 @@
 local M = {}
 
-local DEFAULT_PROFILE = {
-    { "-b", "-JpgFromRaw" },
-    { "-b", "-PreviewImage" },
-    { "-b", "-ThumbnailImage" },
+local PREVIEW_ORDER_DEFAULT = { "JpgFromRaw", "PreviewImage", "ThumbnailImage" }
+local PREVIEW_ORDER_BY_EXT = {
+    rw2 = { "JpgFromRaw2", "JpgFromRaw", "ThumbnailImage" },
 }
+local JPEG_EXTS = { jpg = true, jpeg = true, jpe = true }
 
-local PROFILES = {
-    nef = DEFAULT_PROFILE,
-    dng = DEFAULT_PROFILE,
-    rw2 = {
-        { "-b", "-JpgFromRaw2" },
-        { "-b", "-JpgFromRaw" },
-        { "-b", "-ThumbnailImage" },
-    },
-}
-
--- append-only; old .meta caches are tab-delimited positional data keyed by this index
-local META_TAGS = {
+local META_FIELDS = {
     "Model", "LensModel", "ExposureTime", "FNumber", "ISO", "FocalLength", "DateTimeOriginal",
     "Make", "GPSLatitude", "GPSLongitude",
+    "Orientation",
+    "ImageWidth", "ImageHeight",
 }
-
-local META_ARGS = { "-T", "-f", "-c", "%+.5f" }
-for _, t in ipairs(META_TAGS) do META_ARGS[#META_ARGS + 1] = "-" .. t end
 
 local FIELDS = {
     { "Make",     "Make" },
@@ -33,6 +21,11 @@ local FIELDS = {
     { "Aperture", function(m) return m.FNumber and ("f/" .. m.FNumber) end },
     { "ISO",      "ISO" },
     { "Focal",    "FocalLength" },
+    { "Size",     function(m)
+        if m.ImageWidth and m.ImageHeight then
+            return m.ImageWidth .. "x" .. m.ImageHeight
+        end
+    end },
     { "Date",     "DateTimeOriginal" },
     { "GPS",      function(m)
         if m.GPSLatitude and m.GPSLongitude then
@@ -41,69 +34,65 @@ local FIELDS = {
     end },
 }
 
-local function profile_for(url)
-    local p = PROFILES[(url.ext or ""):lower()]
-    if p then return p end
-    return DEFAULT_PROFILE
+local EXIFTOOL_ARGS = { "-j", "-c", "%+.5f", "-Orientation#" }
+for _, t in ipairs(META_FIELDS) do
+    if t ~= "Orientation" then EXIFTOOL_ARGS[#EXIFTOOL_ARGS + 1] = "-" .. t end
 end
 
-local function run_exiftool(args, url)
+local function file_ext(url)
+    return (url.ext or ""):lower()
+end
+
+local function is_jpeg(url)
+    return JPEG_EXTS[file_ext(url)] == true
+end
+
+local function meta_url(cache)
+    return Url(tostring(cache) .. ".meta")
+end
+
+local function preview_tmp_url(cache)
+    return Url(tostring(cache) .. ".jpg")
+end
+
+local function write_orientation(url, orient)
+    orient = tonumber(orient) or 1
+    if orient < 2 or orient > 8 then return true end
+
     local child = Command("exiftool")
-        :arg(args)
+        :arg("-overwrite_original")
+        :arg("-Orientation#=" .. tostring(orient))
         :arg(tostring(url))
-        :stdout(Command.PIPED)
-        :stderr(Command.PIPED)
-        :spawn()
-    if not child then return nil end
+        :stdout(Command.PIPED):stderr(Command.PIPED):spawn()
+    if not child then return false end
 
     local out = child:wait_with_output()
-    if out and out.status.success and out.stdout ~= "" then
-        return out.stdout
-    end
-    return nil
+    return out and out.status.success
 end
 
-local function extract_meta(url)
-    return run_exiftool(META_ARGS, url)
+local function extract_preview(url)
+    for _, tag in ipairs(PREVIEW_ORDER_BY_EXT[file_ext(url)] or PREVIEW_ORDER_DEFAULT) do
+        local child = Command("exiftool")
+            :arg("-b"):arg("-" .. tag):arg(tostring(url))
+            :stdout(Command.PIPED):stderr(Command.NULL):spawn()
+        if child then
+            local out = child:wait_with_output()
+            if out and out.status.success and out.stdout ~= "" then
+                return out.stdout
+            end
+        end
+    end
 end
 
-local function meta_url(cache) return Url(tostring(cache) .. ".meta") end
-
-local function ensure_cache(job, cache)
-    local meta = meta_url(cache)
-
-    if not fs.cha(cache) then
-        local data
-        for _, args in ipairs(profile_for(job.file.url)) do
-            data = run_exiftool(args, job.file.url)
-            if data then break end
-        end
-        if not data then
-            ya.err("raw-preview: no embedded preview found in " .. tostring(job.file.url))
-            return false
-        end
-
-        local tmp = Url(tostring(cache) .. ".raw")
-        local ok, err = fs.write(tmp, data)
-        if not ok then
-            ya.err("raw-preview: cannot write temp: " .. tostring(err))
-            return false
-        end
-
-        ok = ya.image_precache(tmp, cache)
-        fs.remove("file", tmp)
-        if not ok then
-            ya.err("raw-preview: image_precache failed")
-            return false
-        end
-    end
-
-    if not fs.cha(meta) then
-        local raw = extract_meta(job.file.url)
-        if raw then fs.write(meta, raw) end
-    end
-
-    return true
+local function read_exif(url)
+    local child = Command("exiftool")
+        :arg(EXIFTOOL_ARGS):arg(tostring(url))
+        :stdout(Command.PIPED):stderr(Command.NULL):spawn()
+    if not child then return nil end
+    local out = child:wait_with_output()
+    if not (out and out.status.success and out.stdout ~= "") then return nil end
+    local parsed = ya.json_decode(out.stdout)
+    return parsed and parsed[1]
 end
 
 local function read_text(path)
@@ -114,19 +103,87 @@ local function read_text(path)
     return s
 end
 
-local function parse_meta(raw)
-    local fields, i = {}, 1
-    for field in (raw .. "\t"):gmatch("([^\t]*)\t") do
-        local key = META_TAGS[i]
-        if key and field ~= "-" then fields[key] = field end
-        i = i + 1
+local function write_meta(meta, data)
+    local out = {}
+    for _, t in ipairs(META_FIELDS) do
+        local v = data[t]
+        if v ~= nil and v ~= "" then out[t] = v end
     end
-    return fields
+    fs.write(meta, ya.json_encode(out) .. "\n")
+end
+
+local function read_meta(meta)
+    local raw = read_text(tostring(meta))
+    if not raw then return nil end
+    return ya.json_decode(raw)
+end
+
+local function precache_image(src, cache)
+    if ya.image_precache(src, cache) then return true end
+    ya.err("raw-preview: image_precache failed")
+    return false
+end
+
+local function cache_jpeg(url, cache)
+    return precache_image(url, cache)
+end
+
+local function cache_raw_preview(url, cache, data)
+    local jpeg = extract_preview(url)
+    if not jpeg then
+        ya.err("raw-preview: no embedded preview in " .. tostring(url))
+        return false
+    end
+
+    local tmp = preview_tmp_url(cache)
+    local ok, err = fs.write(tmp, jpeg)
+    if not ok then
+        ya.err("raw-preview: cannot write temp: " .. tostring(err))
+        return false
+    end
+
+    if not write_orientation(tmp, data.Orientation) then
+        fs.remove("file", tmp)
+        ya.err("raw-preview: cannot write orientation")
+        return false
+    end
+
+    ok = precache_image(tmp, cache)
+    fs.remove("file", tmp)
+    return ok
+end
+
+local function ensure_image_cache(url, cache, data)
+    if is_jpeg(url) then return cache_jpeg(url, cache) end
+    return cache_raw_preview(url, cache, data)
+end
+
+local function ensure_meta_cache(meta, data)
+    write_meta(meta, data)
+    return true
+end
+
+local function ensure_cache(job, cache)
+    local meta = meta_url(cache)
+    local need_image = not fs.cha(cache)
+    local need_meta = not fs.cha(meta)
+    if not (need_image or need_meta) then return true end
+
+    local data = read_exif(job.file.url)
+    if not data then
+        ya.err("raw-preview: exiftool failed for " .. tostring(job.file.url))
+        return false
+    end
+
+    if need_image and not ensure_image_cache(job.file.url, cache, data) then return false end
+    if need_meta then return ensure_meta_cache(meta, data) end
+    return true
 end
 
 local function value_of(m, accessor)
     local v = type(accessor) == "function" and accessor(m) or m[accessor]
-    return v or "—"
+    if v ~= nil then return tostring(v) end
+    return "—"
 end
 
 local function meta_widget(m)
@@ -152,9 +209,10 @@ function M:peek(job)
 
     ya.image_show(cache, rects[1])
 
-    local raw = read_text(tostring(meta_url(cache)))
-    if raw then
-        ya.preview_widget(job, meta_widget(parse_meta(raw)):area(rects[2]))
+    local meta = meta_url(cache)
+    local data = read_meta(meta)
+    if data then
+        ya.preview_widget(job, meta_widget(data):area(rects[2]))
     end
 end
 
