@@ -1,0 +1,76 @@
+-- Pure path utilities and structured async Command runner for photography.yazi (Yazi >= 26.9.1).
+local M = {}
+
+-- Return local filesystem path for a Yazi Url only when backed by the local filesystem
+-- (regular path or search result), rejecting remote VFS URLs like sftp:// even though url.path is non-nil.
+function M.local_path(url)
+	if url and (url.spec.is_regular or url.spec.is_search) then
+		return tostring(url.path)
+	end
+	return nil
+end
+
+-- Cross-platform path key normalization (Windows backslashes vs ExifTool forward slashes).
+function M.norm_path(path)
+	if type(path) ~= "string" then
+		return ""
+	end
+	return path:gsub("\\", "/"):lower()
+end
+
+function M.join_path(dir, name)
+	if dir == "" or dir == "." then
+		return name
+	end
+	if dir:sub(-1) == "/" or dir:sub(-1) == "\\" then
+		return dir .. name
+	end
+	return dir .. "/" .. name
+end
+
+function M.split_dir_name(path)
+	local dir, name = path:match("^(.*)[/\\]([^/\\]+)$")
+	if not dir then
+		return ".", path
+	end
+	if dir == "" then
+		dir = "/"
+	end
+	return dir, name
+end
+
+function M.split_ext(filename)
+	local stem, ext = filename:match("^(.*)%.([^%.]+)$")
+	if not stem then
+		return filename, ""
+	end
+	return stem, ext
+end
+
+function M.with_ext(stem, ext) return (ext and ext ~= "") and (stem .. "." .. ext) or stem end
+
+-- Extract lowercase file extension (without leading dot) from a path or Url.
+function M.file_ext(path_or_url)
+	local s = tostring(path_or_url or "")
+	local ext = s:match("%.([^%./\\]+)$")
+	return ext and ext:lower() or ""
+end
+
+-- Run an external binary via Yazi's async Command API.
+-- Returns (output_table?, err_string?, spawn_failed: boolean)
+function M.run_cmd(bin, args, allow_nonzero_stdout)
+	local output, err = Command(bin):arg(args):output()
+	if not output then
+		return nil, string.format("Failed to start `%s`: %s", bin, tostring(err)), true
+	end
+	if not output.status.success then
+		if allow_nonzero_stdout and output.stdout ~= "" then
+			return output, nil, false
+		end
+		local detail = output.stderr ~= "" and output.stderr or ("exit code " .. tostring(output.status.code))
+		return nil, string.format("`%s` failed: %s", bin, detail), false
+	end
+	return output, nil, false
+end
+
+return M

@@ -1,227 +1,120 @@
+--- @since 26.9.1
+
+-- photography.yazi: unified Yazi plugin for photography workflows
+-- Roles: Preloader, Previewer, Spotter, and Functional Plugin (smart rename & RAW-aware zoom).
+
 local M = {}
 
-local PREVIEW_ORDER_DEFAULT = { "JpgFromRaw", "PreviewImage", "ThumbnailImage" }
-local PREVIEW_ORDER_BY_EXT = {
-    rw2 = { "JpgFromRaw2", "JpgFromRaw", "ThumbnailImage" },
+-- All ya.sync() blocks MUST live at the top level and exchange only Sendable values.
+local get_opts = ya.sync(function(state) return state._opts end)
+
+local get_zoom = ya.sync(
+	function(state, url_key) return state._zoom_key == url_key and (state._zoom_level or 0) or 0 end
+)
+
+local update_zoom = ya.sync(function(state, delta, min_l, max_l)
+	local h = cx.active.current.hovered
+	if not h then
+		return nil
+	end
+	local url_key = tostring(h.url)
+	if delta == 0 or state._zoom_key ~= url_key then
+		state._zoom_key = url_key
+		state._zoom_level = 0
+	end
+	if delta ~= 0 then
+		state._zoom_level = ya.clamp(min_l, (state._zoom_level or 0) + delta, max_l)
+	end
+	return { url = Url(h.url), level = state._zoom_level }
+end)
+
+local get_rename_scope = ya.sync(function()
+	local tab = cx.active
+	if not tab then
+		return nil
+	end
+	local cwd = tab.current.cwd
+	local selected, skipped_nonlocal, has_selected = {}, 0, false
+	for _, f in pairs(tab.selected) do
+		has_selected = true
+		if not f.cha.is_dir then
+			local u = f.url
+			if u.spec.is_regular or u.spec.is_search then
+				selected[#selected + 1] = tostring(u.path)
+			else
+				skipped_nonlocal = skipped_nonlocal + 1
+			end
+		end
+	end
+	return {
+		cwd = cwd.spec.is_regular and tostring(cwd.path) or nil,
+		selected = selected,
+		skipped_nonlocal = skipped_nonlocal,
+		has_selected = has_selected,
+	}
+end)
+
+local function resolve_cfg() return require(".config").resolve(get_opts()) end
+
+local MENU_ACTIONS = {
+	{ on = "r", desc = "Smart rename (photos, videos & sidecars)", sub = "rename", args = { "rename" } },
+	{
+		on = "d",
+		desc = "Dry-run rename preview",
+		sub = "rename",
+		args = { "rename", ["dry-run"] = true },
+	},
+	{ on = "p", desc = "Smart rename photos only", sub = "rename", args = { "rename", photos = true } },
+	{ on = "v", desc = "Smart rename videos only", sub = "rename", args = { "rename", videos = true } },
+	{ on = "+", desc = "Zoom in hovered photo", sub = "zoom", args = { "zoom", "1" } },
+	{ on = "-", desc = "Zoom out hovered photo", sub = "zoom", args = { "zoom", "-1" } },
+	{ on = "0", desc = "Reset photo zoom", sub = "zoom", args = { "zoom", "0" } },
 }
-local JPEG_EXTS = { jpg = true, jpeg = true, jpe = true }
 
-local META_FIELDS = {
-    "Model", "LensModel", "ExposureTime", "FNumber", "ISO", "FocalLength", "DateTimeOriginal",
-    "Make", "GPSLatitude", "GPSLongitude",
-    "Orientation",
-    "ImageWidth", "ImageHeight",
-}
+-- Runs synchronously in ~/.config/yazi/init.lua: store raw Sendable user options.
+function M:setup(opts) self._opts = opts or {} end
 
-local FIELDS = {
-    { "Make",     "Make" },
-    { "Model",    "Model" },
-    { "Lens",     "LensModel" },
-    { "Shutter",  "ExposureTime" },
-    { "Aperture", function(m) return m.FNumber and ("f/" .. m.FNumber) end },
-    { "ISO",      "ISO" },
-    { "Focal",    "FocalLength" },
-    { "Size",     function(m)
-        if m.ImageWidth and m.ImageHeight then
-            return m.ImageWidth .. "x" .. m.ImageHeight
-        end
-    end },
-    { "Date",     "DateTimeOriginal" },
-    { "GPS",      function(m)
-        if m.GPSLatitude and m.GPSLongitude then
-            return m.GPSLatitude .. ", " .. m.GPSLongitude
-        end
-    end },
-}
-
-local EXIFTOOL_ARGS = { "-j", "-c", "%+.5f", "-Orientation#" }
-for _, t in ipairs(META_FIELDS) do
-    if t ~= "Orientation" then EXIFTOOL_ARGS[#EXIFTOOL_ARGS + 1] = "-" .. t end
-end
-
-local function file_ext(url)
-    return (url.ext or ""):lower()
-end
-
-local function is_jpeg(url)
-    return JPEG_EXTS[file_ext(url)] == true
-end
-
-local function meta_url(cache)
-    return Url(tostring(cache) .. ".meta")
-end
-
-local function preview_tmp_url(cache)
-    return Url(tostring(cache) .. ".jpg")
-end
-
-local function write_orientation(url, orient)
-    orient = tonumber(orient) or 1
-    if orient < 2 or orient > 8 then return true end
-
-    local child = Command("exiftool")
-        :arg("-overwrite_original")
-        :arg("-Orientation#=" .. tostring(orient))
-        :arg(tostring(url))
-        :stdout(Command.PIPED):stderr(Command.PIPED):spawn()
-    if not child then return false end
-
-    local out = child:wait_with_output()
-    return out and out.status.success
-end
-
-local function extract_preview(url)
-    for _, tag in ipairs(PREVIEW_ORDER_BY_EXT[file_ext(url)] or PREVIEW_ORDER_DEFAULT) do
-        local child = Command("exiftool")
-            :arg("-b"):arg("-" .. tag):arg(tostring(url))
-            :stdout(Command.PIPED):stderr(Command.NULL):spawn()
-        if child then
-            local out = child:wait_with_output()
-            if out and out.status.success and out.stdout ~= "" then
-                return out.stdout
-            end
-        end
-    end
-end
-
-local function read_exif(url)
-    local child = Command("exiftool")
-        :arg(EXIFTOOL_ARGS):arg(tostring(url))
-        :stdout(Command.PIPED):stderr(Command.NULL):spawn()
-    if not child then return nil end
-    local out = child:wait_with_output()
-    if not (out and out.status.success and out.stdout ~= "") then return nil end
-    local parsed = ya.json_decode(out.stdout)
-    return parsed and parsed[1]
-end
-
-local function read_text(path)
-    local f = io.open(path, "r")
-    if not f then return nil end
-    local s = f:read("*a")
-    f:close()
-    return s
-end
-
-local function write_meta(meta, data)
-    local out = {}
-    for _, t in ipairs(META_FIELDS) do
-        local v = data[t]
-        if v ~= nil and v ~= "" then out[t] = v end
-    end
-    fs.write(meta, ya.json_encode(out) .. "\n")
-end
-
-local function read_meta(meta)
-    local raw = read_text(tostring(meta))
-    if not raw then return nil end
-    return ya.json_decode(raw)
-end
-
-local function precache_image(src, cache)
-    if ya.image_precache(src, cache) then return true end
-    ya.err("raw-preview: image_precache failed")
-    return false
-end
-
-local function cache_jpeg(url, cache)
-    return precache_image(url, cache)
-end
-
-local function cache_raw_preview(url, cache, data)
-    local jpeg = extract_preview(url)
-    if not jpeg then
-        ya.err("raw-preview: no embedded preview in " .. tostring(url))
-        return false
-    end
-
-    local tmp = preview_tmp_url(cache)
-    local ok, err = fs.write(tmp, jpeg)
-    if not ok then
-        ya.err("raw-preview: cannot write temp: " .. tostring(err))
-        return false
-    end
-
-    if not write_orientation(tmp, data.Orientation) then
-        fs.remove("file", tmp)
-        ya.err("raw-preview: cannot write orientation")
-        return false
-    end
-
-    ok = precache_image(tmp, cache)
-    fs.remove("file", tmp)
-    return ok
-end
-
-local function ensure_image_cache(url, cache, data)
-    if is_jpeg(url) then return cache_jpeg(url, cache) end
-    return cache_raw_preview(url, cache, data)
-end
-
-local function ensure_meta_cache(meta, data)
-    write_meta(meta, data)
-    return true
-end
-
-local function ensure_cache(job, cache)
-    local meta = meta_url(cache)
-    local need_image = not fs.cha(cache)
-    local need_meta = not fs.cha(meta)
-    if not (need_image or need_meta) then return true end
-
-    local data = read_exif(job.file.url)
-    if not data then
-        ya.err("raw-preview: exiftool failed for " .. tostring(job.file.url))
-        return false
-    end
-
-    if need_image and not ensure_image_cache(job.file.url, cache, data) then return false end
-    if need_meta then return ensure_meta_cache(meta, data) end
-    return true
-end
-
-local function value_of(m, accessor)
-    local v = type(accessor) == "function" and accessor(m) or m[accessor]
-    if v ~= nil then return tostring(v) end
-    return "—"
-end
-
-local function meta_widget(m)
-    local lines = {}
-    for i, f in ipairs(FIELDS) do
-        lines[i] = ui.Line {
-            ui.Span(string.format("%-10s", f[1])):dim(),
-            ui.Span(value_of(m, f[2])),
-        }
-    end
-    return ui.Text(lines)
-end
+function M:preload(job) return require(".preview").preload(job, resolve_cfg()) end
 
 function M:peek(job)
-    local cache = ya.file_cache(job)
-    if not cache then return end
-    if not ensure_cache(job, cache) then return end
-
-    local rects = ui.Layout()
-        :direction(ui.Layout.VERTICAL)
-        :constraints({ ui.Constraint.Min(0), ui.Constraint.Length(#FIELDS) })
-        :split(job.area)
-
-    ya.image_show(cache, rects[1])
-
-    local meta = meta_url(cache)
-    local data = read_meta(meta)
-    if data then
-        ya.preview_widget(job, meta_widget(data):area(rects[2]))
-    end
+	local zoom_level = get_zoom(tostring(job.file.url))
+	return require(".preview").peek(job, resolve_cfg(), zoom_level)
 end
 
-function M:seek(job) end
+function M:seek() end
 
-function M:preload(job)
-    local cache = ya.file_cache(job)
-    if not cache then return true end
-    return ensure_cache(job, cache)
+function M:spot(job) return require(".preview").spot(job, resolve_cfg()) end
+
+function M:entry(job)
+	local args = job.args or {}
+	local sub = args[1]
+
+	if not sub then
+		local cand = ya.which { cands = MENU_ACTIONS }
+		local chosen = cand and MENU_ACTIONS[cand]
+		if not chosen then
+			return
+		end
+		sub, args = chosen.sub, chosen.args
+	end
+
+	local cfg = resolve_cfg()
+	if sub == "rename" then
+		return require(".rename").run(args, cfg, get_rename_scope)
+	elseif sub == "zoom" then
+		local delta = tonumber(args[2]) or 0
+		local st = update_zoom(delta, cfg.zoom.min_level, cfg.zoom.max_level)
+		if st and st.url then
+			ya.emit("peek", { 0, force = true, only_if = st.url })
+		end
+	else
+		ya.notify {
+			title = "Photography",
+			content = "Unknown subcommand: " .. tostring(sub) .. " (expected `rename` or `zoom`)",
+			level = "warn",
+			timeout = 4,
+		}
+	end
 end
 
 return M

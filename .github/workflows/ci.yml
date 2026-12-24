@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lua 5.4 and luacheck
+        run: sudo apt-get update && sudo apt-get install -y lua5.4 lua-check
+
+      - name: Check formatting with StyLua
+        uses: JohnnyMorganz/stylua-action@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          version: latest
+          args: --check .
+
+      - name: Lint with luacheck
+        run: luacheck .
+
+      - name: Lua syntax check
+        run: |
+          for f in *.lua tests/*.lua; do
+            luac5.4 -p "$f"
+          done
+
+      - name: Run unit and contract tests
+        run: lua5.4 tests/run.lua
