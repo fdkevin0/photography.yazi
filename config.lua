@@ -110,6 +110,9 @@ M.DEFAULTS = {
 		brand_suffix = {
 			sony = "shutter_count",
 		},
+		-- Optional date-folder grouping (e.g. "%Y-%m-%d" or "%Y/%Y-%m-%d").
+		group_by_date = false,
+		folder_format = "%Y-%m-%d",
 		lowercase_ext = false,
 		confirm_preview_limit = 12,
 		confirm_width = 74,

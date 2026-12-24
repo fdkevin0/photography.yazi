@@ -59,6 +59,12 @@ local function resolve_cfg() return require(".config").resolve(get_opts()) end
 local MENU_ACTIONS = {
 	{ on = "r", desc = "Smart rename (photos, videos & sidecars)", sub = "rename", args = { "rename" } },
 	{
+		on = "g",
+		desc = "Rename & group into date folders",
+		sub = "rename",
+		args = { "rename", group = true },
+	},
+	{
 		on = "d",
 		desc = "Dry-run rename preview",
 		sub = "rename",

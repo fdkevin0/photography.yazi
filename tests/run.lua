@@ -250,6 +250,21 @@ test("sidecar.discover supports built-in NKSC/XMP/DOP and user-defined custom si
 		"/shoot/CaptureOne/Settings/2026-05-12_181159_42.JPG.cos",
 		"custom Capture One"
 	)
+	assert_eq(
+		by_kind.nksc.target("2026-05-12_181159_42", "JPG", "/shoot/2026-05-12"),
+		"/shoot/2026-05-12/NKSC_PARAM/2026-05-12_181159_42.JPG.nksc",
+		"nksc relocates into target date folder subdir"
+	)
+	assert_eq(
+		by_kind.xmp.target("2026-05-12_181159_42", "JPG", "/shoot/2026-05-12"),
+		"/shoot/2026-05-12/2026-05-12_181159_42.xmp",
+		"xmp relocates into target date folder"
+	)
+	assert_eq(
+		by_kind.c1.target("2026-05-12_181159_42", "JPG", "/shoot/2026/2026-05-12"),
+		"/shoot/2026/2026-05-12/CaptureOne/Settings/2026-05-12_181159_42.JPG.cos",
+		"nested custom sidecar relocates cleanly"
+	)
 end)
 
 -- ---------------------------------------------------------------------------
@@ -480,6 +495,204 @@ test("rename.commit_ops stops on TOCTOU/mid-cycle failure and rolls back complet
 	assert_eq(vfs["/d/B.NEF"], "CONTENT_B", "B restored intact")
 end)
 
+test("rename.validate_folder_format accepts clean relative templates and rejects traversal/illegal paths", function()
+	assert_eq(select(1, rename.validate_folder_format("%Y-%m-%d")), true, "single-level date")
+	assert_eq(select(1, rename.validate_folder_format("%Y/%Y-%m-%d")), true, "nested year/date")
+	assert_eq(select(1, rename.validate_folder_format("%Y/%m/%d")), true, "nested Y/m/d")
+	assert_eq(select(1, rename.validate_folder_format("../%Y-%m-%d")), false, "rejects parent traversal")
+	assert_eq(select(1, rename.validate_folder_format("/%Y-%m-%d")), false, "rejects absolute path")
+	assert_eq(select(1, rename.validate_folder_format("%Y//%m")), false, "rejects empty path segment")
+	assert_eq(select(1, rename.validate_folder_format("%Y\\%m")), false, "rejects backslash")
+	assert_eq(select(1, rename.validate_folder_format(".")), false, "rejects dot segment")
+	assert_eq(select(1, rename.validate_folder_format("")), false, "rejects empty string")
+end)
+
+test("rename.plan groups photos, videos, RAW+JPG pairs, and sidecars into date folders without colliding", function()
+	local cfg = config.resolve({
+		rename = { group_by_date = true, folder_format = "%Y/%Y-%m-%d", sidecars = { "nksc", "xmp" } },
+	})
+	local dir = "/shoot"
+	local dir_names = { "DSC_0001.NEF", "DSC_0001.JPG", "DSC_0001.xmp", "CLIP_01.MP4" }
+	local nksc_names = { "DSC_0001.NEF.nksc" }
+	local assets = {
+		make_asset(dir, "DSC_0001.NEF", "photo", dir_names, nksc_names),
+		make_asset(dir, "DSC_0001.JPG", "photo", dir_names, nksc_names),
+		make_asset(dir, "CLIP_01.MP4", "video", dir_names, nksc_names),
+	}
+	local meta = {
+		["/shoot/DSC_0001.NEF"] = { Make = "NIKON", DateTimeOriginal = "2026:05:12 18:11:59", SubSecTimeOriginal = "42" },
+		["/shoot/DSC_0001.JPG"] = { Make = "NIKON", DateTimeOriginal = "2026:05:12 18:11:59" },
+		["/shoot/CLIP_01.MP4"] = { CreationDate = "2026:05:13 09:00:00+09:00" },
+	}
+	-- Simulate pre-existing file already inside 2026/2026-05-12/ from an earlier import.
+	local existing = {
+		["/shoot/dsc_0001.nef"] = true,
+		["/shoot/dsc_0001.jpg"] = true,
+		["/shoot/dsc_0001.xmp"] = true,
+		["/shoot/clip_01.mp4"] = true,
+		["/shoot/nksc_param/dsc_0001.nef.nksc"] = true,
+		["/shoot/2026/2026-05-12/2026-05-12_181159_42.nef"] = true,
+	}
+
+	local plan = rename.plan(assets, meta, existing, cfg)
+	assert_eq(plan.counts.photos, 2, "RAW+JPG pair renamed")
+	assert_eq(plan.counts.videos, 1, "video renamed")
+	assert_eq(plan.counts.sidecars, 2, "NKSC + XMP relocated")
+	assert_eq(plan.counts.folders, 2, "2 distinct destination date folders")
+
+	local summary = rename.format_summary(plan, cfg, false)
+	assert_true(summary:find("Folders: 2", 1, true) ~= nil, "summary reports folder count")
+	assert_true(
+		summary:find("2026/2026-05-12/2026-05-12_181159_42-1.NEF", 1, true) ~= nil,
+		"summary displays relative folder target"
+	)
+
+	local vfs = simulate_rename({
+		["/shoot/DSC_0001.NEF"] = "RAW",
+		["/shoot/DSC_0001.JPG"] = "JPG",
+		["/shoot/DSC_0001.xmp"] = "XMP",
+		["/shoot/NKSC_PARAM/DSC_0001.NEF.nksc"] = "NKSC",
+		["/shoot/CLIP_01.MP4"] = "VID",
+		["/shoot/2026/2026-05-12/2026-05-12_181159_42.NEF"] = "PRE_EXISTING",
+	}, plan.ops)
+
+	assert_eq(vfs["/shoot/2026/2026-05-12/2026-05-12_181159_42.NEF"], "PRE_EXISTING", "pre-existing file untouched")
+	assert_eq(vfs["/shoot/2026/2026-05-12/2026-05-12_181159_42-1.NEF"], "RAW", "RAW avoids collision with -1")
+	assert_eq(vfs["/shoot/2026/2026-05-12/2026-05-12_181159_42-1.JPG"], "JPG", "JPG stays paired with -1")
+	assert_eq(vfs["/shoot/2026/2026-05-12/2026-05-12_181159_42-1.xmp"], "XMP", "XMP relocated with -1")
+	assert_eq(
+		vfs["/shoot/2026/2026-05-12/NKSC_PARAM/2026-05-12_181159_42-1.NEF.nksc"],
+		"NKSC",
+		"NKSC relocated into date folder NKSC_PARAM with -1"
+	)
+	assert_eq(vfs["/shoot/2026/2026-05-13/2026-05-13_090000.MP4"], "VID", "video routed to its own date folder")
+end)
+
+test("rename.plan prevents double-nesting when files already live inside matching date folder", function()
+	local cfg = config.resolve({ rename = { group_by_date = true, folder_format = "%Y/%Y-%m-%d" } })
+	local dir = "/archive/2026/2026-05-12"
+	local dir_names = { "2026-05-12_181159_42.NEF", "DSC_0099.NEF" }
+	local nksc_names = { "2026-05-12_181159_42.NEF.nksc" }
+	local assets = {
+		make_asset(dir, "2026-05-12_181159_42.NEF", "photo", dir_names, nksc_names),
+		make_asset(dir, "DSC_0099.NEF", "photo", dir_names, nksc_names),
+	}
+	local meta = {
+		["/archive/2026/2026-05-12/2026-05-12_181159_42.NEF"] = {
+			Make = "NIKON",
+			DateTimeOriginal = "2026:05:12 18:11:59",
+			SubSecTimeOriginal = "42",
+		},
+		["/archive/2026/2026-05-12/DSC_0099.NEF"] = {
+			Make = "NIKON",
+			DateTimeOriginal = "2026:05:12 19:00:00",
+			SubSecTimeOriginal = "10",
+		},
+	}
+	local existing = {
+		["/archive/2026/2026-05-12/2026-05-12_181159_42.nef"] = true,
+		["/archive/2026/2026-05-12/nksc_param/2026-05-12_181159_42.nef.nksc"] = true,
+		["/archive/2026/2026-05-12/dsc_0099.nef"] = true,
+	}
+
+	local plan = rename.plan(assets, meta, existing, cfg)
+	assert_eq(plan.counts.unchanged, 1, "already-renamed file in matching date folder is unchanged")
+	assert_eq(plan.counts.photos, 1, "unrenamed file in matching date folder renames in place")
+	assert_eq(plan.counts.folders, 0, "no nested folder created")
+	assert_eq(plan.logical_ops[1].to, "/archive/2026/2026-05-12/2026-05-12_190000_10.NEF", "no double nesting")
+end)
+
+test(
+	"rename.commit_ops creates nested dirs, cleans empty source NKSC_PARAM, and rolls back newly created dirs on failure",
+	function()
+		local files = {
+			["/shoot/DSC_0001.NEF"] = "RAW_1",
+			["/shoot/NKSC_PARAM/DSC_0001.NEF.nksc"] = "NKSC_1",
+		}
+		local dirs = {
+			["/shoot"] = true,
+			["/shoot/NKSC_PARAM"] = true,
+			["/shoot/2026"] = true, -- pre-existing parent must survive rollback!
+		}
+		local function dir_is_empty(d)
+			local prefix = d .. "/"
+			for p in pairs(files) do
+				if p:sub(1, #prefix) == prefix then
+					return false
+				end
+			end
+			for sub in pairs(dirs) do
+				if sub ~= d and sub:sub(1, #prefix) == prefix then
+					return false
+				end
+			end
+			return true
+		end
+		local function make_io(fail_on_rename_call)
+			local rename_calls = 0
+			return {
+				exists = function(p) return files[p] ~= nil or dirs[p] == true end,
+				mkdir = function(d)
+					if files[d] ~= nil or dirs[d] then
+						return false, "EEXIST"
+					end
+					dirs[d] = true
+					return true
+				end,
+				rmdir = function(d)
+					if not dirs[d] or not dir_is_empty(d) then
+						return false, "ENOTEMPTY"
+					end
+					dirs[d] = nil
+					return true
+				end,
+				rename = function(a, b)
+					rename_calls = rename_calls + 1
+					if fail_on_rename_call and rename_calls == fail_on_rename_call then
+						return false, "simulated EIO"
+					end
+					local parent = util.split_dir_name(b)
+					if not dirs[parent] then
+						return false, "ENOENT parent"
+					end
+					files[b] = files[a]
+					files[a] = nil
+					return true
+				end,
+			}
+		end
+
+		local ops = {
+			{ from = "/shoot/DSC_0001.NEF", to = "/shoot/2026/2026-05-12/2026-05-12_181159.NEF", kind = "photo" },
+			{
+				from = "/shoot/NKSC_PARAM/DSC_0001.NEF.nksc",
+				to = "/shoot/2026/2026-05-12/NKSC_PARAM/2026-05-12_181159.NEF.nksc",
+				kind = "sidecar:nksc",
+			},
+		}
+
+		-- Failure on 2nd rename rolls back 1st rename AND newly created dirs, keeping pre-existing /shoot/2026.
+		local fail_res = rename.commit_ops(ops, make_io(2))
+		assert_eq(fail_res.ok, false, "commit reports failure")
+		assert_eq(fail_res.rolled_back, 1, "rolled back moved photo")
+		assert_eq(fail_res.rollback_failed, 0, "zero rollback errors")
+		assert_eq(files["/shoot/DSC_0001.NEF"], "RAW_1", "photo restored")
+		assert_eq(dirs["/shoot/2026"], true, "pre-existing parent preserved")
+		assert_eq(dirs["/shoot/2026/2026-05-12"], nil, "newly created date dir removed on rollback")
+		assert_eq(dirs["/shoot/2026/2026-05-12/NKSC_PARAM"], nil, "newly created NKSC_PARAM removed on rollback")
+
+		-- Successful commit creates date dirs and cleans up emptied source NKSC_PARAM (never removing /shoot).
+		local ok_res = rename.commit_ops(ops, make_io(nil))
+		assert_eq(ok_res.ok, true, "commit succeeds")
+		assert_eq(ok_res.done, 2, "2 logical ops done")
+		assert_eq(ok_res.created_dirs, 2, "created 2026-05-12 and its NKSC_PARAM")
+		assert_eq(files["/shoot/2026/2026-05-12/2026-05-12_181159.NEF"], "RAW_1", "photo moved")
+		assert_eq(files["/shoot/2026/2026-05-12/NKSC_PARAM/2026-05-12_181159.NEF.nksc"], "NKSC_1", "NKSC moved")
+		assert_eq(dirs["/shoot/NKSC_PARAM"], nil, "emptied source NKSC_PARAM cleaned up")
+		assert_eq(dirs["/shoot"], true, "primary source dir untouched")
+	end
+)
+
 -- ---------------------------------------------------------------------------
 -- 6. Strict shipped Yazi 26.9.1 contract end-to-end integration tests
 --    Exposes ONLY exact v26.9.1 APIs: fs.cha, fs.unique("file", ...), fs.remove("file", ...),
@@ -687,9 +900,42 @@ test(
 			end,
 			truncate = function(s, opts) return s:sub(1, opts.max) end,
 		}
-		-- Exact v26.9.1 fs table: ONLY cha, write, rename, remove(kind, url), unique(kind, url), read_dir!
+		-- Exact v26.9.1 fs table: cha, create, write, rename, remove(kind, url), unique(kind, url), read_dir.
+		local dirs_on_disk = { ["/shoot"] = true, ["/shoot/NKSC_PARAM"] = true, ["/cache"] = true }
+		local function dir_has_children(d)
+			local prefix = d .. "/"
+			for p in pairs(files_on_disk) do
+				if p:sub(1, #prefix) == prefix then
+					return true
+				end
+			end
+			for sub in pairs(dirs_on_disk) do
+				if sub ~= d and sub:sub(1, #prefix) == prefix then
+					return true
+				end
+			end
+			return false
+		end
 		_G.fs = {
-			cha = function(u) return files_on_disk[tostring(u)] and { is_dir = false } or nil end,
+			cha = function(u)
+				local s = tostring(u)
+				if files_on_disk[s] ~= nil then
+					return { is_dir = false }
+				end
+				if dirs_on_disk[s] then
+					return { is_dir = true }
+				end
+				return nil
+			end,
+			create = function(kind, u)
+				assert_true(kind == "dir" or kind == "dir_all", "fs.create expects 'dir' or 'dir_all'")
+				local s = tostring(u)
+				if files_on_disk[s] ~= nil or dirs_on_disk[s] then
+					return false, "EEXIST"
+				end
+				dirs_on_disk[s] = true
+				return true
+			end,
 			write = function(u, data)
 				files_on_disk[tostring(u)] = data
 				return true
@@ -700,9 +946,18 @@ test(
 				return true
 			end,
 			remove = function(kind, u)
-				assert_eq(kind, "file", "fs.remove expects kind='file'")
-				files_on_disk[tostring(u)] = nil
-				return true
+				local s = tostring(u)
+				if kind == "file" then
+					files_on_disk[s] = nil
+					return true
+				elseif kind == "dir" then
+					if not dirs_on_disk[s] or dir_has_children(s) then
+						return false, "ENOTEMPTY"
+					end
+					dirs_on_disk[s] = nil
+					return true
+				end
+				error("unexpected fs.remove kind: " .. tostring(kind))
 			end,
 			unique = function(kind, u)
 				assert_eq(kind, "file", "fs.unique expects kind='file'")
@@ -856,8 +1111,8 @@ test(
 			plugin:spot({ file = real_file, skip = 5 })
 			assert_eq(#spotted_tables, 2, "spot_table rendered both times")
 
-			-- 4. Portrait Zoom via interactive ya.which menu (item 5 = zoom +1)
-			which_answer = 5
+			-- 4. Portrait Zoom via interactive ya.which menu (item 6 = zoom +1)
+			which_answer = 6
 			plugin:entry({ args = {} })
 			local zoomed = shown_images[#shown_images]
 			assert_true(zoomed.url:match("%.zoom%.webp$") ~= nil, "menu zoom renders persistent zoom slot")
@@ -949,6 +1204,41 @@ test(
 			assert_eq(files_on_disk["/shoot/2026-05-12_181159_42.NEF"], "RAW_1", "search:// NEF 1 renamed")
 			assert_eq(files_on_disk["/shoot/2026-05-12_181200_01.NEF"], "RAW_2", "search:// NEF 2 renamed")
 			assert_eq(files_on_disk["/shoot/NKSC_PARAM/2026-05-12_181159_42.NEF.nksc"], "NKSC_1", "NKSC synced")
+
+			-- 11. Date-folder grouping: rejects unsafe --folder-format, pre-scans existing destination date dir, relocates NKSC & cleans empty source NKSC_PARAM
+			notif_before = #notifications
+			plugin:entry({ args = { "rename", ["folder-format"] = "../escape" } })
+			assert_eq(#notifications, notif_before + 1, "unsafe folder-format notifies")
+			assert_eq(notifications[#notifications].level, "error", "unsafe folder-format is error level")
+
+			files_on_disk["/shoot/2026-05-12_181159_42.NEF"] = nil
+			files_on_disk["/shoot/2026-05-12_181200_01.NEF"] = nil
+			files_on_disk["/shoot/2026-05-12_181500.MOV"] = nil
+			files_on_disk["/shoot/NKSC_PARAM/2026-05-12_181159_42.NEF.nksc"] = nil
+			files_on_disk["/shoot/DSC_0001.NEF"] = "NEW_RAW_1"
+			files_on_disk["/shoot/NKSC_PARAM/DSC_0001.NEF.nksc"] = "NEW_NKSC_1"
+			dirs_on_disk["/shoot/2026-05-12"] = true
+			files_on_disk["/shoot/2026-05-12/2026-05-12_181159_42.NEF"] = "EARLIER_IMPORT"
+			_G.cx.active.current.cwd = make_url("/shoot")
+			_G.cx.active.selected = {}
+
+			plugin:entry({ args = { "rename", group = true } })
+			assert_eq(
+				files_on_disk["/shoot/2026-05-12/2026-05-12_181159_42.NEF"],
+				"EARLIER_IMPORT",
+				"existing dest file untouched"
+			)
+			assert_eq(
+				files_on_disk["/shoot/2026-05-12/2026-05-12_181159_42-1.NEF"],
+				"NEW_RAW_1",
+				"pre-scan avoided dest collision"
+			)
+			assert_eq(
+				files_on_disk["/shoot/2026-05-12/NKSC_PARAM/2026-05-12_181159_42-1.NEF.nksc"],
+				"NEW_NKSC_1",
+				"NKSC relocated into date folder with matching -1 suffix"
+			)
+			assert_eq(dirs_on_disk["/shoot/NKSC_PARAM"], nil, "empty source NKSC_PARAM cleaned up")
 		end)
 
 		io.open = orig_io_open

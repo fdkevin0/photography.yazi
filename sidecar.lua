@@ -37,7 +37,8 @@ function M.active_rules(cfg)
 end
 
 -- Helper matching `<key>` inside `index`, preserving original sidecar extension casing.
-local function match_sidecar(found, kind, target_dir, index, key, use_full_primary)
+-- `target(new_stem, new_ext, new_primary_dir?)` encapsulates `subdir` so callers never read rule internals.
+local function match_sidecar(found, kind, primary_dir, subdir, index, key, use_full_primary)
 	if not index then
 		return nil
 	end
@@ -46,12 +47,15 @@ local function match_sidecar(found, kind, target_dir, index, key, use_full_prima
 		return nil
 	end
 	local _, sc_ext = util.split_ext(actual)
+	local from_dir = subdir and util.join_path(primary_dir, subdir) or primary_dir
 	found[#found + 1] = {
 		kind = kind,
-		from = util.join_path(target_dir, actual),
-		target = function(new_stem, new_ext)
+		from = util.join_path(from_dir, actual),
+		target = function(new_stem, new_ext, new_primary_dir)
+			local base_dir = new_primary_dir or primary_dir
+			local dest_dir = subdir and util.join_path(base_dir, subdir) or base_dir
 			local base = use_full_primary and util.with_ext(new_stem, new_ext) or new_stem
-			return util.join_path(target_dir, base .. "." .. sc_ext)
+			return util.join_path(dest_dir, base .. "." .. sc_ext)
 		end,
 	}
 	return actual
@@ -71,18 +75,17 @@ function M.discover(dir, filename, rules, dir_index, subdir_indices)
 	local lower_stem = stem:lower()
 
 	for _, rule in ipairs(rules or {}) do
-		local target_dir = rule.subdir and util.join_path(dir, rule.subdir) or dir
 		local index = rule.subdir and (subdir_indices and subdir_indices[rule.subdir]) or dir_index
 		local suffix = "." .. rule.ext
 
 		local full_hit
 		if rule.mode ~= "stem" then
-			full_hit = match_sidecar(found, rule.name, target_dir, index, lower_file .. suffix, true)
+			full_hit = match_sidecar(found, rule.name, dir, rule.subdir, index, lower_file .. suffix, true)
 		end
 		if rule.mode ~= "full" then
 			local stem_key = lower_stem .. suffix
 			if not (full_hit and index and index[stem_key] == full_hit) then
-				match_sidecar(found, rule.name, target_dir, index, stem_key, false)
+				match_sidecar(found, rule.name, dir, rule.subdir, index, stem_key, false)
 			end
 		end
 	end
