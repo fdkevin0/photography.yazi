@@ -12,6 +12,10 @@ A unified [Yazi](https://yazi-rs.github.io) plugin for photography workflows: fa
   - Smart orientation handling that avoids double-rotating portrait JPEGs already rotated in-camera
 - **Detailed EXIF Spotter (`spot` via `Tab`)**
   - Shows extended shooting metadata (EV, exposure program, metering mode, white balance, color space, shutter count, etc.) alongside standard file info
+- **Fullscreen Lightbox HUD (`plugin photography -- view`)**
+  - Single-key entry into a dedicated fullscreen photo inspection mode (`rt.mgr.ratio = { 0, 0, 1 }`) with its own conflict-free single-key loop (`Layer::Which` silent capture) — no need to bind a dozen chords in `keymap.toml`
+  - Top status HUD (`[pos/total]`, selection dot `●`, filename, compact camera/lens/exposure/ISO, zoom scale) + bottom key-hint bar, with 3 HUD modes (`compact` / `full` EXIF / `clean` photo-only) cycled via `i`
+  - Instant fullscreen ↔ filmstrip (`{ 0, 1, 5 }`) layout toggle (`f`), RAW-aware zoom (`+`/`-`/`z`), photo selection (`Space`), interactive key help (`?`), and guaranteed layout restoration on exit (`q`/`Esc`) or error
 - **RAW-Aware Focus-Check Zoom (`plugin photography -- zoom`)**
   - Zooms into the center of RAW and JPEG photos (`+` / `-` / `0`) using cached full-resolution embedded JPEGs without invoking ImageMagick on raw sensor files, while preserving the bottom EXIF panel
 - **Transactional Batch Rename (`plugin photography -- rename`)**
@@ -78,53 +82,48 @@ prepend_spotters = [
 
 ### 2. `~/.config/yazi/keymap.toml`
 
+The recommended setup only needs **two** bindings — one to enter Fullscreen Lightbox HUD (which provides single-key navigation, zoom, selection, and HUD toggles inside) and one for the photography action menu:
+
 ```toml
-# Interactive photography action menu (rename / dry-run / zoom)
+# Enter Fullscreen Lightbox HUD (j/k, +/-/z, Space, i, f, ?, q/Esc inside)
+[[mgr.prepend_keymap]]
+on   = "P"
+run  = "plugin photography -- view"
+desc = "Open Photography Lightbox HUD"
+
+# Interactive photography action menu (lightbox / rename / date-group / dry-run / zoom)
 [[mgr.prepend_keymap]]
 on   = [ "<C-p>", "p" ]
 run  = "plugin photography"
 desc = "Photography menu"
+```
 
-# Smart batch rename (selected files, or current directory)
+Optional direct batch-rename bindings:
+
+```toml
 [[mgr.prepend_keymap]]
 on   = [ "<C-p>", "r" ]
 run  = "plugin photography -- rename"
 desc = "Smart rename photos, videos & sidecars"
 
-# Smart batch rename & group into date folders (e.g. 2026-05-12/)
 [[mgr.prepend_keymap]]
 on   = [ "<C-p>", "g" ]
 run  = "plugin photography -- rename --group"
 desc = "Rename & group into date folders"
-
-# Dry-run rename preview without touching disk
-[[mgr.prepend_keymap]]
-on   = [ "<C-p>", "d" ]
-run  = "plugin photography -- rename --dry-run"
-desc = "Preview smart rename plan"
-
-# Optional filtered renames
-[[mgr.prepend_keymap]]
-on   = [ "<C-p>", "v" ]
-run  = "plugin photography -- rename --videos"
-desc = "Smart rename videos only"
-
-# RAW-aware focus-check zoom
-[[mgr.prepend_keymap]]
-on   = "+"
-run  = "plugin photography -- zoom 1"
-desc = "Zoom in photo"
-
-[[mgr.prepend_keymap]]
-on   = "-"
-run  = "plugin photography -- zoom -1"
-desc = "Zoom out photo"
-
-[[mgr.prepend_keymap]]
-on   = "="
-run  = "plugin photography -- zoom 0"
-desc = "Reset photo zoom"
 ```
+
+#### Lightbox HUD Keybindings (`plugin photography -- view`)
+
+| Key | Action |
+| :--- | :--- |
+| `j` / `↓` / `→` / `l` | Next photo |
+| `k` / `↑` / `←` / `h` | Previous photo |
+| `+` / `=` / `-` / `z` | Zoom in / Zoom out / Reset zoom |
+| `Space` | Toggle Yazi selection (`●` indicator in HUD) |
+| `i` | Cycle HUD mode (`compact` → `full` EXIF → `clean` photo-only) |
+| `f` | Toggle fullscreen (`{0, 0, 1}`) ↔ filmstrip (`{0, 1, 5}`) |
+| `?` | Show interactive Lightbox keybinding help |
+| `q` / `Esc` | Exit Lightbox and restore original pane layout |
 
 ### 3. `~/.config/yazi/init.lua` (Optional)
 
@@ -151,6 +150,12 @@ require("photography"):setup {
         step = 0.2,
         min_level = -5,
         max_level = 10,
+    },
+    lightbox = {
+        hud_mode = "compact",           -- "compact" | "full" | "clean"
+        fullscreen_ratio = { 0, 0, 1 },
+        filmstrip_ratio = { 0, 1, 5 },
+        reset_zoom_on_exit = true,
     },
     rename = {
         date_format = "%Y-%m-%d_%H%M%S",
@@ -179,10 +184,11 @@ require("photography"):setup {
 | `config.lua` | Sendable-safe default configuration and deep-merge resolver |
 | `exif.lua` | Single-pass ExifTool probe, chunked batch rename scan, preview extraction, and safe orientation check |
 | `cache.lua` | Concurrency-safe temp files, atomic versioned `.meta` persistence, and decoupled image/EXIF caching |
-| `preview.lua` | Unified Previewer, Preloader, responsive EXIF overlay, and `Tab` Spotter |
+| `preview.lua` | Unified Previewer, Preloader, Lightbox HUD overlays, responsive EXIF panel, and `Tab` Spotter |
 | `zoom.lua` | Pure orientation-aware geometry and center-crop focus-check generator over cached full-res embedded JPEGs |
+| `lightbox.lua` | Fullscreen Lightbox HUD modal controller (`Layer::Which` silent key loop, filmstrip/HUD state, safe cleanup) |
 | `sidecar.lua` | Declarative sidecar discovery and linked target mapping (`sidecar_defs`) |
-| `rename.lua` | Pure deterministic rename planner (collision/cycle resolution) + transactional `ya.confirm` executor |
+| `rename.lua` | Pure deterministic rename planner (collision/cycle/date-folder resolution) + transactional `ya.confirm` executor |
 
 ## Development & Testing
 

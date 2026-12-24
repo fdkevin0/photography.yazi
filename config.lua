@@ -69,6 +69,13 @@ M.DEFAULTS = {
 		max_level = 10,
 	},
 
+	lightbox = {
+		hud_mode = "compact", -- "compact" | "full" | "clean"
+		fullscreen_ratio = { 0, 0, 1 },
+		filmstrip_ratio = { 0, 1, 5 },
+		reset_zoom_on_exit = true,
+	},
+
 	rename = {
 		date_format = "%Y-%m-%d_%H%M%S",
 		suffix_sep = "_",
