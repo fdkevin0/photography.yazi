@@ -27,6 +27,8 @@ M.DEFAULTS = {
 		placeholder = "—",
 		gps_format = "%+.5f",
 		fields = {
+			"rating",
+			"label",
 			"make",
 			"model",
 			"lens",
@@ -44,6 +46,8 @@ M.DEFAULTS = {
 		width = 64,
 		height = 24,
 		fields = {
+			"rating",
+			"label",
 			"make",
 			"model",
 			"lens",
@@ -74,6 +78,21 @@ M.DEFAULTS = {
 		fullscreen_ratio = { 0, 0, 1 },
 		filmstrip_ratio = { 0, 1, 5 },
 		reset_zoom_on_exit = true,
+	},
+
+	nksc = {
+		-- Nikon NX Studio default color label names for slots 1-9 (0 = none).
+		labels = {
+			"Red",
+			"Orange",
+			"Yellow",
+			"Green",
+			"Cyan",
+			"Blue",
+			"Purple",
+			"Magenta",
+			"Pink",
+		},
 	},
 
 	rename = {

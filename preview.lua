@@ -1,7 +1,9 @@
--- Previewer, Preloader, and Spotter logic with EXIF formatting, responsive layout, and unified zoom rendering.
+-- Previewer, Preloader, and Spotter logic with EXIF/NKSC formatting, responsive layout, and unified zoom rendering.
 local config = require(".config")
 local cache = require(".cache")
 local zoom = require(".zoom")
+local util = require(".util")
+local nksc = require(".nksc")
 
 local M = {}
 
@@ -45,6 +47,16 @@ end
 
 -- Declarative field registry: maps Sendable config keys to display labels and tag/formatter specs.
 M.FIELD_SPECS = {
+	rating = {
+		label = "Rating",
+		omit_empty = true,
+		get = function(m) return nksc.format_rating(m.NKSC_Rating) end,
+	},
+	label = {
+		label = "Label",
+		omit_empty = true,
+		get = function(m, cfg) return nksc.format_label(m.NKSC_Label, cfg, m.NKSC_LabelName) end,
+	},
 	make = { label = "Make", tag = "Make" },
 	model = { label = "Model", tag = "Model" },
 	lens = { label = "Lens", get = function(m) return m.LensModel or m.LensID or m.Lens end },
@@ -63,7 +75,7 @@ M.FIELD_SPECS = {
 	color_space = { label = "Color", tag = "ColorSpace" },
 }
 
-function M.format_field(meta, key, placeholder)
+function M.format_field(meta, key, placeholder, cfg)
 	placeholder = placeholder or config.DEFAULTS.preview.placeholder
 	local spec = M.FIELD_SPECS[key]
 	if not spec then
@@ -75,7 +87,7 @@ function M.format_field(meta, key, placeholder)
 		if spec.tag then
 			value = meta[spec.tag]
 		elseif spec.get then
-			value = spec.get(meta)
+			value = spec.get(meta, cfg)
 		end
 	end
 
@@ -96,11 +108,14 @@ function M.format_field(meta, key, placeholder)
 	return spec.label, text
 end
 
-local function build_rows(meta, fields, zoom_scale, placeholder)
+local function build_rows(meta, fields, zoom_scale, placeholder, cfg)
 	local rows = {}
 	for _, key in ipairs(fields or {}) do
-		local label, val = M.format_field(meta, key, placeholder)
-		rows[#rows + 1] = { label = label, value = val }
+		local spec = M.FIELD_SPECS[key]
+		local label, val = M.format_field(meta, key, placeholder, cfg)
+		if not (spec and spec.omit_empty and val == placeholder) then
+			rows[#rows + 1] = { label = label, value = val }
+		end
 	end
 	if zoom_scale and math.abs(zoom_scale - 1.0) > 0.01 then
 		rows[#rows + 1] = { label = "Zoom", value = string.format("%.1fx", zoom_scale) }
@@ -120,9 +135,34 @@ function M.has_displayable_meta(meta)
 	return false
 end
 
+local function attach_nksc(meta, file_url, cfg)
+	local local_path = util.local_path(file_url)
+	local mark = local_path and nksc.read(local_path, cfg) or nil
+	if not mark then
+		return meta
+	end
+	local has_rating = mark.rating ~= nil and mark.rating ~= 0
+	local has_label = (mark.label ~= nil and mark.label > 0) or (mark.label_name ~= nil and mark.label_name ~= "")
+	if not (has_rating or has_label) then
+		return meta
+	end
+	local merged = {}
+	for k, v in pairs(meta or {}) do
+		merged[k] = v
+	end
+	if has_rating then
+		merged.NKSC_Rating = mark.rating
+	end
+	if has_label then
+		merged.NKSC_Label = mark.label
+		merged.NKSC_LabelName = mark.label_name
+	end
+	return merged
+end
+
 local HUD_COMPACT_FIELDS = { "model", "focal", "aperture", "shutter", "iso" }
 
-function M.format_hud_top(meta, view_state, filename, zoom_scale, placeholder)
+function M.format_hud_top(meta, view_state, filename, zoom_scale, placeholder, cfg)
 	view_state = view_state or {}
 	placeholder = placeholder or config.DEFAULTS.preview.placeholder
 	local left = {}
@@ -141,9 +181,20 @@ function M.format_hud_top(meta, view_state, filename, zoom_scale, placeholder)
 		parts[#parts + 1] = table.concat(left, " ")
 	end
 
+	if type(meta) == "table" then
+		local rating_text = nksc.format_rating(meta.NKSC_Rating)
+		if rating_text then
+			parts[#parts + 1] = rating_text
+		end
+		local label_text = nksc.format_label(meta.NKSC_Label, cfg, meta.NKSC_LabelName)
+		if label_text then
+			parts[#parts + 1] = label_text
+		end
+	end
+
 	if M.has_displayable_meta(meta) then
 		for _, key in ipairs(HUD_COMPACT_FIELDS) do
-			local _, val = M.format_field(meta, key, placeholder)
+			local _, val = M.format_field(meta, key, placeholder, cfg)
 			if val ~= placeholder then
 				parts[#parts + 1] = key == "iso" and ("ISO " .. val) or val
 			end
@@ -158,7 +209,7 @@ end
 
 function M.format_hud_hints(view_state)
 	local layout_hint = (view_state and view_state.filmstrip) and "f Fullscreen" or "f Filmstrip"
-	return "j/k Next/Prev  +/- Zoom  z Reset  Space Select  i HUD  " .. layout_hint .. "  ? Help  q Exit"
+	return "j/k Nav  1-5/0/x Rate  c Label  +/- Zoom  Space Select  i HUD  " .. layout_hint .. "  ? Help  q Exit"
 end
 
 local function vsplit(area, constraints)
@@ -217,7 +268,7 @@ local function render_view(job, img_url, layout, meta, rows, view_state, zoom_sc
 	local widgets = {}
 	if layout.top then
 		local filename = job.file.name or tostring(job.file.url):match("[^/\\]+$") or ""
-		local top_text = M.format_hud_top(meta, view_state, filename, zoom_scale, cfg.preview.placeholder)
+		local top_text = M.format_hud_top(meta, view_state, filename, zoom_scale, cfg.preview.placeholder, cfg)
 		widgets[#widgets + 1] = ui.Line({ ui.Span(ui.truncate(top_text, { max = layout.top.w })) }):area(layout.top)
 	end
 	if layout.meta then
@@ -245,6 +296,7 @@ function M.peek(job, cfg, view_state)
 		return ya.preview_widget(job, err or Err("Failed to generate preview"))
 	end
 
+	meta = attach_nksc(meta, job.file.url, cfg)
 	local has_meta = M.has_displayable_meta(meta)
 	local zoom_level = (view_state and view_state.zoom_level) or 0
 	local is_lightbox = view_state and view_state.lightbox == true
@@ -252,7 +304,7 @@ function M.peek(job, cfg, view_state)
 	local function layout_for(scale)
 		local rows
 		if has_meta then
-			rows = build_rows(meta, cfg.preview.fields, scale, placeholder)
+			rows = build_rows(meta, cfg.preview.fields, scale, placeholder, cfg)
 		elseif scale then
 			rows = { { label = "Zoom", value = string.format("%.1fx", scale) } }
 		else
@@ -290,7 +342,7 @@ end
 local function spot_base(job, cfg)
 	local placeholder = cfg.preview.placeholder
 	local cache_url = cache.file_cache_for(job.file)
-	local meta = cache.ensure_meta(job.file, cache_url, cfg)
+	local meta = attach_nksc(cache.ensure_meta(job.file, cache_url, cfg), job.file.url, cfg)
 
 	if not M.has_displayable_meta(meta) then
 		return {}
@@ -298,7 +350,7 @@ local function spot_base(job, cfg)
 
 	local rows = { ui.Row({ "Photography" }):style(ui.Style():fg("green")) }
 	for _, key in ipairs(cfg.spot.fields) do
-		local label, val = M.format_field(meta, key, placeholder)
+		local label, val = M.format_field(meta, key, placeholder, cfg)
 		if val ~= placeholder then
 			rows[#rows + 1] = ui.Row { "  " .. label .. ":", val }
 		end

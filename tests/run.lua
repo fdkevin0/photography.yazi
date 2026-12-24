@@ -22,6 +22,7 @@ local zoom = require(".zoom")
 local sidecar = require(".sidecar")
 local rename = require(".rename")
 local lightbox = require(".lightbox")
+local nksc = require(".nksc")
 
 local passed, failed = 0, 0
 
@@ -386,7 +387,7 @@ local function with_yazi_env(opts, fn)
 	}
 	_G.fs = mfs:as_yazi_fs(make_url)
 	io.open = function(path, mode)
-		if mode == "r" and mfs.files[path] ~= nil then
+		if (mode == "r" or mode == "rb") and mfs.files[path] ~= nil then
 			local content = mfs.files[path]
 			return { read = function() return content end, close = function() end }
 		end
@@ -1295,6 +1296,285 @@ test(
 			plugin:entry({ args = { "view" } })
 			assert_eq(table.concat(_G.rt.mgr.ratio, ","), "2,3,4", "ratio restored even after crash")
 			assert_eq(env.notifications[#env.notifications].level, "error", "crash surfaced as error notification")
+		end)
+	end
+)
+
+-- ---------------------------------------------------------------------------
+-- 4. Native Nikon .nksc codec & Lightbox/mark Yazi 26.9.1 contract tests
+-- ---------------------------------------------------------------------------
+test(
+	"nksc Base64, byte-preserving surgical patch, attribute/legacy forms, custom labels, and corruption guards",
+	function()
+		local cfg = config.resolve()
+
+		-- Base64 round-trip across padding cases + 76-char &#xA; wrapping + malformed rejection
+		for _, sample in ipairs({ "", "A", "AB", "ABC", "\239\187\191<?xpacket?>", string.rep("NikonNXStudio!", 12) }) do
+			local enc = nksc.base64_encode(sample, 76, "&#xA;")
+			local dec, err = nksc.base64_decode(enc)
+			assert_eq(err, nil, "base64 decode succeeds")
+			assert_eq(dec, sample, "base64 round-trip matches")
+		end
+		assert_eq(select(1, nksc.base64_decode("not!valid!")), nil, "rejects invalid base64 chars")
+		assert_eq(select(1, nksc.base64_decode("ABC")), nil, "rejects invalid base64 length")
+
+		-- Realistic Nikon NX Studio .nksc with NineEdits, Trim, GPS, MicrosoftPhoto:Rating, and dc:subject
+		local nine_edits = "&lt;DevelopSettings exposure=&quot;+0.50&quot; curve=&quot;100%25&quot;/&gt;"
+		local inner_xmp = table.concat({
+			'<?xpacket begin="\239\187\191" id="W5M0MpCehiHzreSzNTczkc9d"?>',
+			'<x:xmpmeta xmlns:x="adobe:ns:meta/">',
+			' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
+			'  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"',
+			'    xmlns:MicrosoftPhoto="http://ns.microsoft.com/photo/1.2/"',
+			'    xmlns:dc="http://purl.org/dc/elements/1.1/">',
+			"   <xmp:Rating>2</xmp:Rating>",
+			"   <MicrosoftPhoto:Rating>25</MicrosoftPhoto:Rating>",
+			"   <dc:subject><rdf:Bag><rdf:li>Kyoto</rdf:li></rdf:Bag></dc:subject>",
+			"  </rdf:Description>",
+			" </rdf:RDF>",
+			"</x:xmpmeta>",
+			'<?xpacket end="w"?>',
+		}, "\n")
+		local real_nksc = table.concat({
+			'<?xpacket begin="\239\187\191" id="W5M0MpCehiHzreSzNTczkc9d"?>',
+			'<x:xmpmeta xmlns:x="adobe:ns:meta/">',
+			' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
+			'  <rdf:Description rdf:about=""',
+			'    xmlns:sdc="http://ns.nikon.com/sdc/1.0/"',
+			'    xmlns:ast="http://ns.nikon.com/asteroid/1.0/"',
+			'    xmlns:astype="http://ns.nikon.com/asteroid/Types/1.0/"',
+			'    xmlns:nine="http://ns.nikon.com/nine/1.0/">',
+			"   <sdc:about>nikon sidecar/1.0</sdc:about>",
+			'   <ast:XMLPackets rdf:parseType="Resource">',
+			"    <rdf:value>" .. nksc.base64_encode(inner_xmp, 76, "&#xA;") .. "</rdf:value>",
+			"    <astype:Type>Binary</astype:Type>",
+			"   </ast:XMLPackets>",
+			"   <ast:GPSLatitude>35,41.37N</ast:GPSLatitude>",
+			"   <nine:Label>0</nine:Label>",
+			"   <nine:Rating>2</nine:Rating>",
+			"   <nine:NineEdits>" .. nine_edits .. "</nine:NineEdits>",
+			"   <nine:Trim>10,20,3000,2000</nine:Trim>",
+			"  </rdf:Description>",
+			" </rdf:RDF>",
+			"</x:xmpmeta>",
+			'<?xpacket end="w"?>',
+		}, "\n")
+
+		-- Patch rating=4, label=1 -> preserves NineEdits/Trim/GPS/dc:subject byte-for-byte & updates MicrosoftPhoto:Rating
+		local patched, perr = nksc.patch(real_nksc, { rating = 4, label = 1 }, cfg)
+		assert_eq(perr, nil, "patch succeeds")
+		assert_true(
+			patched:find("<nine:NineEdits>" .. nine_edits .. "</nine:NineEdits>", 1, true) ~= nil,
+			"NineEdits intact"
+		)
+		assert_true(patched:find("<nine:Trim>10,20,3000,2000</nine:Trim>", 1, true) ~= nil, "Trim intact")
+		assert_true(patched:find("<ast:GPSLatitude>35,41.37N</ast:GPSLatitude>", 1, true) ~= nil, "GPS intact")
+		assert_true(patched:find("<nine:Rating>4</nine:Rating>", 1, true) ~= nil, "nine:Rating updated")
+		assert_true(patched:find("<nine:Label>1</nine:Label>", 1, true) ~= nil, "nine:Label updated")
+		local val_b64 = patched:match("<rdf:value>(.-)</rdf:value>")
+		assert_true(val_b64:find("&#xA;", 1, true) ~= nil, "Base64 wrapped with &#xA;")
+		local dec_inner = nksc.base64_decode(val_b64)
+		assert_true(dec_inner:find("<xmp:Rating>4</xmp:Rating>", 1, true) ~= nil, "embedded xmp:Rating synced")
+		assert_true(dec_inner:find("<xmp:Label>Red</xmp:Label>", 1, true) ~= nil, "embedded xmp:Label synced")
+		assert_true(dec_inner:find("<MicrosoftPhoto:Rating>75</MicrosoftPhoto:Rating>", 1, true) ~= nil, "MS rating synced")
+		assert_true(dec_inner:find("<rdf:li>Kyoto</rdf:li>", 1, true) ~= nil, "embedded dc:subject preserved")
+
+		local parsed = nksc.parse(patched, cfg)
+		assert_eq(parsed.rating, 4, "parsed rating")
+		assert_eq(parsed.label, 1, "parsed label")
+		assert_eq(parsed.label_name, "Red", "parsed label_name")
+		assert_eq(nksc.format_rating(4), "★★★★☆", "format 4 stars")
+		assert_eq(nksc.format_rating(-1), "✕ Rejected", "format rejected")
+		assert_eq(nksc.format_label(1, cfg), "[1 Red]", "format label")
+
+		-- Reject (-1) + clear label (0) removes xmp:Label and sets nine:Label=0
+		local rejected = nksc.patch(patched, { rating = -1, label = 0 }, cfg)
+		local rej_parsed = nksc.parse(rejected, cfg)
+		assert_eq(rej_parsed.rating, -1, "rejected rating")
+		assert_eq(rej_parsed.label, 0, "label cleared")
+		assert_eq(rej_parsed.label_name, nil, "label_name cleared")
+		local rej_inner = nksc.base64_decode(rejected:match("<rdf:value>(.-)</rdf:value>"))
+		assert_eq(rej_inner:find("xmp:Label", 1, true), nil, "xmp:Label removed on clear")
+		assert_true(
+			rej_inner:find("<MicrosoftPhoto:Rating>0</MicrosoftPhoto:Rating>", 1, true) ~= nil,
+			"MS rating 0 on reject"
+		)
+
+		-- Attribute-form XMP + custom XML-special label name + missing ast:XMLPackets injection
+		local custom_cfg = config.resolve({ nksc = { labels = { [1] = "Keep & Edit" } } })
+		assert_eq(nksc.format_label(1, custom_cfg), "[1 Keep & Edit]", "custom label 1")
+		assert_eq(nksc.format_label(2, custom_cfg), "[2 Orange]", "unset slots fall back to NX Studio defaults")
+
+		local attr_inner = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			.. '<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3" xmp:Label="Blue"/></rdf:RDF></x:xmpmeta>'
+		local attr_doc = '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" '
+			.. 'xmlns:ast="http://ns.nikon.com/asteroid/1.0/" xmlns:nine="http://ns.nikon.com/nine/1.0/" nine:Rating="0" nine:Label="0">'
+			.. '<ast:XMLPackets rdf:parseType="Resource"><rdf:value>'
+			.. nksc.base64_encode(attr_inner)
+			.. "</rdf:value></ast:XMLPackets></rdf:Description></rdf:RDF>"
+		local ap = nksc.parse(attr_doc, cfg)
+		assert_eq(ap.rating, 3, "attribute xmp:Rating read over zero nine:Rating")
+		assert_eq(ap.label, 6, "attribute xmp:Label='Blue' mapped to slot 6")
+		local patched_attr = nksc.patch(attr_doc, { label = 1 }, custom_cfg)
+		local ap2 = nksc.parse(patched_attr, custom_cfg)
+		assert_eq(ap2.label, 1, "attribute label updated")
+		assert_eq(ap2.label_name, "Keep & Edit", "XML-escaped custom label round-trips")
+
+		-- Sidecar without ast:XMLPackets injects packet while preserving edits
+		local minimal_nine = '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			.. '<rdf:Description rdf:about="" xmlns:nine="http://ns.nikon.com/nine/1.0/">'
+			.. "<nine:Rating>1</nine:Rating><nine:NineEdits>KEEP_ME</nine:NineEdits></rdf:Description></rdf:RDF>"
+		local upgraded = nksc.patch(minimal_nine, { label = 9 }, cfg)
+		assert_true(upgraded:find("<nine:NineEdits>KEEP_ME</nine:NineEdits>", 1, true) ~= nil, "edits kept on upgrade")
+		assert_eq(nksc.parse(upgraded, cfg).rating, 1, "existing rating kept in injected XMLPackets")
+		assert_eq(nksc.parse(upgraded, cfg).label, 9, "new label applied")
+
+		-- Fresh creation & corruption fail-safe
+		local fresh = nksc.create_document({ rating = 5, label = 9 }, cfg)
+		local fp = nksc.parse(fresh, cfg)
+		assert_eq(fp.rating, 5, "fresh doc rating")
+		assert_eq(fp.label, 9, "fresh doc label")
+		assert_eq(select(1, nksc.patch("<not-rdf/>", { rating = 1 }, cfg)), nil, "corrupt XML rejected")
+		assert_eq(
+			select(
+				1,
+				nksc.patch(real_nksc:gsub("<rdf:value>.-</rdf:value>", "<rdf:value>!!!BAD!!!</rdf:value>"), { rating = 1 }, cfg)
+			),
+			nil,
+			"corrupt Base64 rejected without overwriting"
+		)
+	end
+)
+
+test(
+	"Yazi 26.9.1 contract: Lightbox NKSC rating/label HUD refresh, 3-pane/spot omit-empty, batch mark, and media/VFS guards",
+	function()
+		local f1 =
+			{ url = make_url("/shoot/DSC_0001.NEF"), name = "DSC_0001.NEF", cha = { len = 100, mtime = 1, is_dir = false } }
+		local f2 =
+			{ url = make_url("/shoot/DSC_0002.NEF"), name = "DSC_0002.NEF", cha = { len = 100, mtime = 2, is_dir = false } }
+		local vid =
+			{ url = make_url("/shoot/CLIP_01.MP4"), name = "CLIP_01.MP4", cha = { len = 100, mtime = 3, is_dir = false } }
+		local txt =
+			{ url = make_url("/shoot/notes.txt"), name = "notes.txt", cha = { len = 10, mtime = 4, is_dir = false } }
+		local observed = {}
+
+		with_yazi_env({
+			ratio = { 1, 4, 3 },
+			files = {
+				["/shoot/DSC_0001.NEF"] = "RAW_1",
+				["/shoot/DSC_0002.NEF"] = "RAW_2",
+				["/shoot/CLIP_01.MP4"] = "VID_1",
+				["/shoot/notes.txt"] = "TXT",
+			},
+			dirs = { ["/shoot"] = true, ["/cache"] = true },
+			folder_files = { f1, f2 },
+			exif_by_path = {
+				["/shoot/DSC_0001.NEF"] = {
+					Make = "NIKON",
+					Model = "Z8",
+					Orientation = 1,
+					JpgFromRaw = "(Binary data 1024 bytes)",
+				},
+				["/shoot/DSC_0002.NEF"] = {
+					Make = "NIKON",
+					Model = "Z8",
+					Orientation = 1,
+					JpgFromRaw = "(Binary data 1024 bytes)",
+				},
+			},
+			which_seq = {
+				"4", -- rate 4 stars -> creates NKSC_PARAM/DSC_0001.NEF.nksc
+				function(env)
+					observed.after_rate4 = env.preview_widgets[#env.preview_widgets][1]._payload[1]._payload
+					return "c" -- open color label picker
+				end,
+				"1", -- pick label 1 (Red)
+				function(env)
+					observed.after_label1 = env.preview_widgets[#env.preview_widgets][1]._payload[1]._payload
+					return "x" -- mark rejected (-1)
+				end,
+				function(env)
+					observed.after_reject = env.preview_widgets[#env.preview_widgets][1]._payload[1]._payload
+					return "0" -- clear rating (keeps label 1)
+				end,
+				function(env)
+					observed.after_clear = env.preview_widgets[#env.preview_widgets][1]._payload[1]._payload
+					return "q" -- exit Lightbox
+				end,
+			},
+		}, function(plugin, env)
+			local job = { file = f1, area = { x = 0, y = 0, w = 100, h = 24 }, skip = 0, sig = 88, scope = "tab-1" }
+			env.peek_job = job
+
+			-- Unrated 3-pane preview omits Rating & Label rows (default 10 EXIF rows, not 12)
+			plugin:peek(job)
+			local unrated_lines = env.preview_widgets[#env.preview_widgets][1]._payload
+			assert_eq(#unrated_lines, 10, "unrated 3-pane preview omits empty rating/label rows")
+
+			-- Enter Lightbox and run 4 -> c+1 -> x -> 0 -> q
+			plugin:entry({ args = { "view" } })
+			assert_true(observed.after_rate4:find("★★★★☆", 1, true) ~= nil, "HUD updates immediately on key 4")
+			assert_true(
+				observed.after_label1:find("★★★★☆  ·  [1 Red]", 1, true) ~= nil,
+				"HUD shows rating + label"
+			)
+			assert_true(observed.after_reject:find("✕ Rejected  ·  [1 Red]", 1, true) ~= nil, "HUD shows rejected")
+			assert_eq(observed.after_clear:find("★", 1, true), nil, "key 0 clears stars")
+			assert_true(observed.after_clear:find("[1 Red]", 1, true) ~= nil, "key 0 preserves color label")
+
+			-- Sidecar created atomically with zero leftover .tmp files
+			local sc1 = "/shoot/NKSC_PARAM/DSC_0001.NEF.nksc"
+			assert_true(env.files[sc1] ~= nil, "NKSC sidecar written")
+			for p in pairs(env.files) do
+				assert_eq(p:find("%.tmp"), nil, "no leftover temp file: " .. p)
+			end
+
+			-- After exiting Lightbox, 3-pane preview shows Label (11 rows: Label + 10 EXIF, omitting cleared Rating)
+			local rated_lines = env.preview_widgets[#env.preview_widgets][1]._payload
+			assert_eq(#rated_lines, 11, "3-pane preview shows active Label and omits empty Rating")
+
+			-- Spotter displays Label row
+			plugin:spot({ file = f1, skip = 0 })
+			local spot_rows = env.spotted_tables[#env.spotted_tables]._payload
+			local saw_spot_label = false
+			for _, row in ipairs(spot_rows) do
+				if type(row._payload) == "table" and row._payload[1] == "  Label:" and row._payload[2] == "[1 Red]" then
+					saw_spot_label = true
+				end
+			end
+			assert_true(saw_spot_label, "Spotter displays NKSC Label")
+
+			-- Batch `mark` across selected files
+			_G.cx.active.selected = { f1, f2 }
+			plugin:entry({ args = { "mark", rating = 5, label = 9 } })
+			local p1 = nksc.parse(env.files["/shoot/NKSC_PARAM/DSC_0001.NEF.nksc"], config.resolve())
+			local p2 = nksc.parse(env.files["/shoot/NKSC_PARAM/DSC_0002.NEF.nksc"], config.resolve())
+			assert_eq(p1.rating, 5, "batch mark updated f1 rating")
+			assert_eq(p1.label, 9, "batch mark updated f1 label")
+			assert_eq(p2.rating, 5, "batch mark created f2 NKSC rating")
+			assert_eq(p2.label, 9, "batch mark created f2 NKSC label")
+			_G.cx.active.selected = {}
+
+			-- Video allows rating, rejects color label (per Nikon NX Studio spec)
+			_G.cx.active.current.hovered = vid
+			plugin:entry({ args = { "mark", rating = 3 } })
+			assert_eq(
+				nksc.parse(env.files["/shoot/NKSC_PARAM/CLIP_01.MP4.nksc"], config.resolve()).rating,
+				3,
+				"video rating written"
+			)
+			plugin:entry({ args = { "mark", label = 2 } })
+			assert_eq(env.notifications[#env.notifications].level, "error", "video color label rejected")
+
+			-- Non-media & SFTP VFS targets rejected without creating sidecars
+			_G.cx.active.current.hovered = txt
+			plugin:entry({ args = { "mark", rating = 1 } })
+			assert_eq(env.files["/shoot/NKSC_PARAM/notes.txt.nksc"], nil, "non-media file rejected")
+			_G.cx.active.current.hovered =
+				{ url = make_url("sftp://nas//photos/remote.nef"), cha = { len = 10, mtime = 1, is_dir = false } }
+			plugin:entry({ args = { "mark", rating = 1 } })
+			assert_eq(env.notifications[#env.notifications].level, "warn", "SFTP VFS file rejected")
 		end)
 	end
 )
