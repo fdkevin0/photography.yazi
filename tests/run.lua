@@ -186,7 +186,7 @@ local function create_mock_fs(initial_files, initial_dirs)
 				files[tostring(u)] = data
 				return true
 			end,
-			rename = function(a, b) return self:rename(tostring(a), tostring(b), false) end,
+			rename = function(a, b) return self:rename(tostring(a), tostring(b), true) end,
 			remove = function(kind, u)
 				if kind == "file" then
 					files[tostring(u)] = nil
@@ -1080,8 +1080,12 @@ test(
 				},
 			},
 		}, function(plugin, env)
-			plugin:entry({ args = { "rename", ["folder-format"] = "../escape" } })
-			assert_eq(env.notifications[#env.notifications].level, "error", "unsafe --folder-format rejected upfront")
+			for _, bad_fmt in ipairs({ "../escape", "", true }) do
+				local before = #env.notifications
+				plugin:entry({ args = { "rename", ["folder-format"] = bad_fmt } })
+				assert_eq(#env.notifications, before + 1, "invalid --folder-format notifies")
+				assert_eq(env.notifications[#env.notifications].level, "error", "invalid --folder-format errors upfront")
+			end
 
 			plugin:entry({ args = { "rename", group = true } })
 			assert_eq(

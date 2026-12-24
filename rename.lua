@@ -73,7 +73,10 @@ end
 local function active_folder_format(cfg)
 	local rename_cfg = (cfg and cfg.rename) or {}
 	if rename_cfg.group_by_date then
-		return rename_cfg.folder_format or RENAME_DEFAULTS.folder_format
+		if rename_cfg.folder_format == nil then
+			return RENAME_DEFAULTS.folder_format
+		end
+		return rename_cfg.folder_format
 	end
 	return nil
 end
@@ -166,7 +169,7 @@ local function build_groups(assets, norm_meta, cfg)
 	local lowercase_ext = rename_cfg.lowercase_ext == true
 	local folder_fmt = active_folder_format(cfg)
 	local format_err
-	if folder_fmt then
+	if folder_fmt ~= nil then
 		local valid
 		valid, format_err = M.validate_folder_format(folder_fmt)
 		if not valid then
@@ -758,11 +761,8 @@ local function collect_assets(scope, flags, cfg)
 end
 
 local function effective_cfg(cfg, flags)
-	local override_fmt
-	if type(flags.folder_format) == "string" and flags.folder_format ~= "" then
-		override_fmt = flags.folder_format
-	end
-	if not flags.group and not flags.no_group and not override_fmt then
+	local has_override_fmt = flags.folder_format ~= nil
+	if not flags.group and not flags.no_group and not has_override_fmt then
 		return cfg
 	end
 	local eff, eff_rename = {}, {}
@@ -774,9 +774,9 @@ local function effective_cfg(cfg, flags)
 	end
 	if flags.no_group then
 		eff_rename.group_by_date = false
-	elseif override_fmt then
+	elseif has_override_fmt then
 		eff_rename.group_by_date = true
-		eff_rename.folder_format = override_fmt
+		eff_rename.folder_format = flags.folder_format
 	elseif flags.group then
 		eff_rename.group_by_date = true
 	end
@@ -894,7 +894,7 @@ function M.run(args, cfg, get_scope)
 	local flags = parse_run_flags(args)
 	local run_cfg = effective_cfg(cfg, flags)
 	local folder_fmt = active_folder_format(run_cfg)
-	if folder_fmt then
+	if folder_fmt ~= nil then
 		local valid, format_err = M.validate_folder_format(folder_fmt)
 		if not valid then
 			return notify("Invalid folder_format: " .. tostring(format_err), "error")
