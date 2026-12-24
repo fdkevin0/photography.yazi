@@ -130,13 +130,13 @@ local function deep_copy(v)
 	return out
 end
 
-local function is_array(t)
+local function is_nonempty_array(t)
 	if type(t) ~= "table" then
 		return false
 	end
 	local n = #t
 	if n == 0 then
-		return next(t) == nil
+		return false
 	end
 	local count = 0
 	for k in pairs(t) do
@@ -152,12 +152,15 @@ local function deep_merge(base, override)
 	if type(override) ~= "table" then
 		return override
 	end
-	if type(base) ~= "table" or is_array(override) then
+	if type(base) ~= "table" or is_nonempty_array(override) then
 		return deep_copy(override)
+	end
+	if next(override) == nil then
+		return is_nonempty_array(base) and {} or deep_copy(base)
 	end
 	local out = deep_copy(base)
 	for k, v in pairs(override) do
-		if type(v) == "table" and type(out[k]) == "table" and not is_array(v) then
+		if type(v) == "table" and type(out[k]) == "table" then
 			out[k] = deep_merge(out[k], v)
 		else
 			out[k] = deep_copy(v)

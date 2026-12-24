@@ -11,7 +11,7 @@ local MAX_COLLISIONS = 9999
 local RENAME_DEFAULTS = config.DEFAULTS.rename
 
 -- Parse ExifTool timestamps ("2026:05:12 18:11:59", "+09:00", ".42Z"). Rejects zeroed dates.
-function M.parse_timestamp(raw)
+local function parse_timestamp(raw)
 	if type(raw) ~= "string" then
 		return nil
 	end
@@ -22,7 +22,7 @@ function M.parse_timestamp(raw)
 	return { Y = y, m = mo, d = d, H = h, M = mi, S = s, frac = (frac and frac ~= "") and frac or nil }
 end
 
-function M.format_timestamp(ts, fmt)
+local function format_timestamp(ts, fmt)
 	return ((fmt or RENAME_DEFAULTS.date_format):gsub("%%([YmdHMS])", function(k) return ts[k] or ("%" .. k) end))
 end
 
@@ -34,7 +34,7 @@ local function clean_token(val)
 	return cleaned ~= "" and cleaned or nil
 end
 
-function M.brand_strategy(make, cfg)
+local function brand_strategy(make, cfg)
 	local rename_cfg = (cfg and cfg.rename) or {}
 	local default_strat = rename_cfg.default_suffix or RENAME_DEFAULTS.default_suffix
 	if type(make) ~= "string" then
@@ -49,33 +49,25 @@ function M.brand_strategy(make, cfg)
 	return default_strat
 end
 
-local SAMPLE_TS = { Y = "2026", m = "05", d = "12", H = "18", M = "11", S = "59" }
-
 local function dir_key(dir) return util.norm_path(dir):gsub("/+$", "") end
 
--- Format and validate a relative date subfolder path (e.g. "2026-05-12" or "2026/2026-05-12").
-local function format_folder_subpath(ts, folder_fmt)
+-- Validate a relative date subfolder template statically (timestamp tokens expand to digits only).
+function M.validate_folder_format(folder_fmt)
 	if type(folder_fmt) ~= "string" or folder_fmt == "" then
-		return nil, "folder_format must be a non-empty string"
+		return false, "folder_format must be a non-empty string"
 	end
 	if folder_fmt:find("[%z\1-\31]") or folder_fmt:find("\\", 1, true) then
-		return nil, "folder_format contains illegal characters"
+		return false, "folder_format contains illegal characters"
 	end
-	local formatted = M.format_timestamp(ts, folder_fmt)
-	if formatted == "" or formatted:sub(1, 1) == "/" or formatted:sub(-1) == "/" or formatted:find("//", 1, true) then
-		return nil, "folder_format must be a clean relative path"
+	if folder_fmt:sub(1, 1) == "/" or folder_fmt:sub(-1) == "/" or folder_fmt:find("//", 1, true) then
+		return false, "folder_format must be a clean relative path"
 	end
-	for seg in formatted:gmatch("[^/]+") do
+	for seg in folder_fmt:gmatch("[^/]+") do
 		if seg == "." or seg == ".." or seg:match("^%s*$") then
-			return nil, "folder_format cannot contain '.' or '..' segments"
+			return false, "folder_format cannot contain '.' or '..' segments"
 		end
 	end
-	return formatted, nil
-end
-
-function M.validate_folder_format(folder_fmt)
-	local _, err = format_folder_subpath(SAMPLE_TS, folder_fmt)
-	return err == nil, err
+	return true, nil
 end
 
 local function active_folder_format(cfg)
@@ -112,51 +104,59 @@ local function display_rel(base_dir, full_path)
 	return name
 end
 
--- Compute target stem (without extension or collision suffix) for one media asset.
--- Returns (base_stem?, skip_reason?, dt_part?, has_suffix?, ts?)
-function M.compute_base_stem(asset, meta, cfg)
+local function parse_asset_timestamp(asset, meta)
 	if type(meta) ~= "table" then
-		return nil, "no metadata", nil, false, nil
+		return nil, "no metadata"
+	end
+	if asset.kind == "video" then
+		local ts = parse_timestamp(meta.CreationDate)
+			or parse_timestamp(meta.DateTimeOriginal)
+			or parse_timestamp(meta.MediaCreateDate)
+			or parse_timestamp(meta.CreateDate)
+		if not ts then
+			return nil, "missing video creation timestamp"
+		end
+		return ts, nil
+	end
+	local ts = parse_timestamp(meta.DateTimeOriginal) or parse_timestamp(meta.CreateDate)
+	if not ts then
+		return nil, "missing DateTimeOriginal"
+	end
+	return ts, nil
+end
+
+local function compute_asset_target(asset, meta, cfg, folder_fmt)
+	local ts, skip_reason = parse_asset_timestamp(asset, meta)
+	if not ts then
+		return nil, skip_reason
 	end
 
 	local rename_cfg = (cfg and cfg.rename) or {}
 	local date_fmt = rename_cfg.date_format or RENAME_DEFAULTS.date_format
 	local suffix_sep = rename_cfg.suffix_sep or RENAME_DEFAULTS.suffix_sep
+	local dt = format_timestamp(ts, date_fmt)
+	local target_dir = folder_fmt and resolve_target_dir(asset.dir, format_timestamp(ts, folder_fmt)) or asset.dir
 
-	if asset.kind == "video" then
-		local ts = M.parse_timestamp(meta.CreationDate)
-			or M.parse_timestamp(meta.DateTimeOriginal)
-			or M.parse_timestamp(meta.MediaCreateDate)
-			or M.parse_timestamp(meta.CreateDate)
-		if not ts then
-			return nil, "missing video creation timestamp", nil, false, nil
-		end
-		local dt = M.format_timestamp(ts, date_fmt)
-		return dt, nil, dt, false, ts
-	end
-
-	local ts = M.parse_timestamp(meta.DateTimeOriginal) or M.parse_timestamp(meta.CreateDate)
-	if not ts then
-		return nil, "missing DateTimeOriginal", nil, false, nil
-	end
-
-	local dt = M.format_timestamp(ts, date_fmt)
-	local strat = M.brand_strategy(meta.Make, cfg)
 	local suffix
-
-	if strat == "shutter_count" then
-		suffix = clean_token(meta.ShutterCount)
-			or clean_token(meta.ImageCount)
-			or clean_token(meta.SubSecTimeOriginal)
-			or ts.frac
-	elseif strat == "subsec" then
-		suffix = clean_token(meta.SubSecTimeOriginal) or ts.frac
+	if asset.kind ~= "video" then
+		local strat = brand_strategy(meta.Make, cfg)
+		if strat == "shutter_count" then
+			suffix = clean_token(meta.ShutterCount)
+				or clean_token(meta.ImageCount)
+				or clean_token(meta.SubSecTimeOriginal)
+				or ts.frac
+		elseif strat == "subsec" then
+			suffix = clean_token(meta.SubSecTimeOriginal) or ts.frac
+		end
 	end
 
-	if suffix then
-		return dt .. suffix_sep .. suffix, nil, dt, true, ts
-	end
-	return dt, nil, dt, false, ts
+	return {
+		base_stem = suffix and (dt .. suffix_sep .. suffix) or dt,
+		dt = dt,
+		has_suffix = suffix ~= nil,
+		target_dir = target_dir,
+	},
+		nil
 end
 
 -- Stage 3a: Group same-shot RAW+JPG pairs by (dir, orig_stem, dt), preferring RAW's richer suffix.
@@ -165,6 +165,14 @@ local function build_groups(assets, norm_meta, cfg)
 	local pair_raw_jpg = rename_cfg.pair_raw_jpg ~= false
 	local lowercase_ext = rename_cfg.lowercase_ext == true
 	local folder_fmt = active_folder_format(cfg)
+	local format_err
+	if folder_fmt then
+		local valid
+		valid, format_err = M.validate_folder_format(folder_fmt)
+		if not valid then
+			folder_fmt = nil
+		end
+	end
 
 	local sorted = {}
 	for i, asset in ipairs(assets) do
@@ -174,44 +182,39 @@ local function build_groups(assets, norm_meta, cfg)
 
 	local groups, group_by_key, skipped = {}, {}, {}
 	for _, asset in ipairs(sorted) do
-		local meta = norm_meta[util.norm_path(asset.path)]
-		local base_stem, reason, dt, has_suffix, ts = M.compute_base_stem(asset, meta, cfg)
-		local target_dir = asset.dir
-		if base_stem and folder_fmt then
-			local subpath, ferr = format_folder_subpath(ts, folder_fmt)
-			if not subpath then
-				base_stem, reason = nil, ferr
-			else
-				target_dir = resolve_target_dir(asset.dir, subpath)
-			end
+		local target, reason
+		if format_err then
+			reason = format_err
+		else
+			target, reason = compute_asset_target(asset, norm_meta[util.norm_path(asset.path)], cfg, folder_fmt)
 		end
 
-		if not base_stem then
+		if not target then
 			skipped[#skipped + 1] = { path = asset.path, reason = reason or "skipped" }
 		else
 			local is_raw = asset.kind == "photo" and not exif.is_direct_image(asset.name, cfg)
-			local priority = (is_raw and 2 or 0) + (has_suffix and 1 or 0)
+			local priority = (is_raw and 2 or 0) + (target.has_suffix and 1 or 0)
 			local entry = {
 				asset = asset,
 				target_ext = lowercase_ext and asset.ext:lower() or asset.ext,
 			}
 			local group_key = (pair_raw_jpg and asset.kind == "photo")
-					and (util.norm_path(asset.dir) .. "\0" .. asset.stem:lower() .. "\0" .. (dt or base_stem):lower())
+					and (util.norm_path(asset.dir) .. "\0" .. asset.stem:lower() .. "\0" .. target.dt:lower())
 				or util.norm_path(asset.path)
 
 			local group = group_by_key[group_key]
 			if not group then
 				group = {
 					dir = asset.dir,
-					target_dir = target_dir,
-					base_stem = base_stem,
+					target_dir = target.target_dir,
+					base_stem = target.base_stem,
 					best_priority = priority,
 					entries = {},
 				}
 				group_by_key[group_key] = group
 				groups[#groups + 1] = group
 			elseif priority > group.best_priority then
-				group.base_stem, group.best_priority = base_stem, priority
+				group.base_stem, group.best_priority = target.base_stem, priority
 			end
 			group.entries[#group.entries + 1] = entry
 		end
@@ -365,9 +368,9 @@ function M.plan(assets, meta_by_path, existing_set, cfg)
 				reserved[util.norm_path(target.new_path)] = true
 				if entry.asset.path ~= target.new_path then
 					if moved_dir then
-						local fk = dir_key(group.target_dir)
-						if not dest_folders[fk] then
-							dest_folders[fk] = true
+						local folder_key = dir_key(group.target_dir)
+						if not dest_folders[folder_key] then
+							dest_folders[folder_key] = true
 							counts.folders = counts.folders + 1
 						end
 					end
@@ -475,7 +478,18 @@ local function rollback_dirs(created_dirs, rmdir)
 	return failed
 end
 
--- Create missing destination parent directories shallowest-first, tracking only newly created dirs for rollback.
+local function dir_error_result(path, msg, created_dirs, rmdir)
+	return {
+		ok = false,
+		failed_index = 0,
+		failed_op = { from = path, to = path, old_name = path, new_name = path },
+		err = msg,
+		rolled_back = 0,
+		rollback_failed = rollback_dirs(created_dirs, rmdir),
+	}
+end
+
+-- Create missing destination parent directories shallowest-first, rejecting regular-file collisions upfront.
 local function ensure_target_dirs(ops, io_ops)
 	if not io_ops.mkdir then
 		return {}, nil
@@ -483,11 +497,18 @@ local function ensure_target_dirs(ops, io_ops)
 	local created_dirs, ensured = {}, {}
 	for _, op in ipairs(ops) do
 		local parent = util.split_dir_name(op.to)
-		local pkey = dir_key(parent)
-		if parent ~= "" and parent ~= "." and parent ~= "/" and not ensured[pkey] then
+		local parent_key = dir_key(parent)
+		if parent ~= "" and parent ~= "." and parent ~= "/" and not ensured[parent_key] then
 			local chain = {}
 			local cur = parent
-			while cur ~= "" and cur ~= "." and cur ~= "/" and not ensured[dir_key(cur)] and not io_ops.exists(cur) do
+			while cur ~= "" and cur ~= "." and cur ~= "/" and not ensured[dir_key(cur)] do
+				local kind = io_ops.stat(cur)
+				if kind == "dir" then
+					break
+				elseif kind ~= nil then
+					return nil,
+						dir_error_result(cur, "destination directory path is an existing file", created_dirs, io_ops.rmdir)
+				end
 				chain[#chain + 1] = cur
 				local up = util.split_dir_name(cur)
 				if up == cur then
@@ -496,24 +517,21 @@ local function ensure_target_dirs(ops, io_ops)
 				cur = up
 			end
 			for i = #chain, 1, -1 do
-				local d = chain[i]
-				local ok, merr = io_ops.mkdir(d)
+				local dir_path = chain[i]
+				local ok, mkdir_err = io_ops.mkdir(dir_path)
 				if not ok then
-					local rb_failed = rollback_dirs(created_dirs, io_ops.rmdir)
 					return nil,
-						{
-							ok = false,
-							failed_index = 0,
-							failed_op = { from = d, to = d, old_name = d, new_name = d },
-							err = "mkdir failed: " .. tostring(merr or "unable to create directory"),
-							rolled_back = 0,
-							rollback_failed = rb_failed,
-						}
+						dir_error_result(
+							dir_path,
+							"mkdir failed: " .. tostring(mkdir_err or "unable to create directory"),
+							created_dirs,
+							io_ops.rmdir
+						)
 				end
-				created_dirs[#created_dirs + 1] = d
-				ensured[dir_key(d)] = true
+				created_dirs[#created_dirs + 1] = dir_path
+				ensured[dir_key(dir_path)] = true
 			end
-			ensured[pkey] = true
+			ensured[parent_key] = true
 		end
 	end
 	return created_dirs, nil
@@ -537,17 +555,17 @@ local function cleanup_empty_sidecar_dirs(ops, rmdir)
 		if not op.is_temp and op.kind and op.kind:match("^sidecar:") then
 			local src_dir = util.split_dir_name(op.from)
 			local dst_dir = util.split_dir_name(op.to)
-			local skey = dir_key(src_dir)
-			if skey ~= dir_key(dst_dir) and not primary_src_dirs[skey] and not seen[skey] then
-				seen[skey] = true
+			local src_key = dir_key(src_dir)
+			if src_key ~= dir_key(dst_dir) and not primary_src_dirs[src_key] and not seen[src_key] then
+				seen[src_key] = true
 				candidates[#candidates + 1] = src_dir
 			end
 		end
 	end
 
 	table.sort(candidates, function(a, b) return #a > #b end)
-	for _, d in ipairs(candidates) do
-		rmdir(d)
+	for _, dir_path in ipairs(candidates) do
+		rmdir(dir_path)
 	end
 end
 
@@ -562,7 +580,7 @@ function M.commit_ops(ops, io_ops)
 	for idx, op in ipairs(ops) do
 		local same_target_ci = util.norm_path(op.from) == util.norm_path(op.to)
 		local err_msg
-		if not same_target_ci and io_ops.exists(op.to) then
+		if not same_target_ci and io_ops.stat(op.to) ~= nil then
 			err_msg = "target already exists on disk (TOCTOU conflict)"
 		else
 			local ok, err = io_ops.rename(op.from, op.to)
@@ -604,15 +622,10 @@ end
 
 function M.format_summary(plan, cfg, dry_run)
 	local c = plan.counts
-	local counts_line = (c.folders or 0) > 0
-			and string.format(
-				"  Photos: %d  |  Videos: %d  |  Sidecars: %d  |  Folders: %d",
-				c.photos,
-				c.videos,
-				c.sidecars,
-				c.folders
-			)
-		or string.format("  Photos: %d  |  Videos: %d  |  Sidecars: %d", c.photos, c.videos, c.sidecars)
+	local counts_line = string.format("  Photos: %d  |  Videos: %d  |  Sidecars: %d", c.photos, c.videos, c.sidecars)
+	if (c.folders or 0) > 0 then
+		counts_line = counts_line .. string.format("  |  Folders: %d", c.folders)
+	end
 	local lines = {
 		dry_run and "[Dry Run] Rename Plan:" or "Rename Plan:",
 		counts_line,
@@ -745,8 +758,10 @@ local function collect_assets(scope, flags, cfg)
 end
 
 local function effective_cfg(cfg, flags)
-	local override_fmt = type(flags.folder_format) == "string" and flags.folder_format ~= "" and flags.folder_format
-		or nil
+	local override_fmt
+	if type(flags.folder_format) == "string" and flags.folder_format ~= "" then
+		override_fmt = flags.folder_format
+	end
 	if not flags.group and not flags.no_group and not override_fmt then
 		return cfg
 	end
@@ -770,8 +785,7 @@ local function effective_cfg(cfg, flags)
 end
 
 -- Stage 2.5: Pre-scan existing destination date folders (and their sidecar subdirs) to prevent collisions.
-local function prescan_target_dirs(assets, meta_by_path, index_dir, cfg)
-	local folder_fmt = active_folder_format(cfg)
+local function prescan_target_dirs(assets, meta_by_path, index_dir, folder_fmt)
 	if not folder_fmt then
 		return
 	end
@@ -780,13 +794,9 @@ local function prescan_target_dirs(assets, meta_by_path, index_dir, cfg)
 		norm_meta[util.norm_path(k)] = v
 	end
 	for _, asset in ipairs(assets) do
-		local meta = norm_meta[util.norm_path(asset.path)]
-		local base_stem, _, _, _, ts = M.compute_base_stem(asset, meta, cfg)
-		if base_stem and ts then
-			local subpath = format_folder_subpath(ts, folder_fmt)
-			if subpath then
-				index_dir(resolve_target_dir(asset.dir, subpath))
-			end
+		local ts = parse_asset_timestamp(asset, norm_meta[util.norm_path(asset.path)])
+		if ts then
+			index_dir(resolve_target_dir(asset.dir, format_timestamp(ts, folder_fmt)))
 		end
 	end
 end
@@ -798,12 +808,12 @@ end
 local function parse_run_flags(args)
 	local a = args or {}
 	return {
-		dry_run = (a["dry-run"] or a.dry_run) == true,
+		dry_run = a["dry-run"] == true,
 		only_photos = a.photos == true,
 		only_videos = a.videos == true,
-		group = a.group == true or a["group-by-date"] == true,
-		no_group = a["no-group"] == true or a.no_group == true,
-		folder_format = a["folder-format"] or a.folder_format,
+		group = a.group == true,
+		no_group = a["no-group"] == true,
+		folder_format = a["folder-format"],
 	}
 end
 
@@ -885,9 +895,9 @@ function M.run(args, cfg, get_scope)
 	local run_cfg = effective_cfg(cfg, flags)
 	local folder_fmt = active_folder_format(run_cfg)
 	if folder_fmt then
-		local valid, ferr = M.validate_folder_format(folder_fmt)
+		local valid, format_err = M.validate_folder_format(folder_fmt)
 		if not valid then
-			return notify("Invalid folder_format: " .. tostring(ferr), "error")
+			return notify("Invalid folder_format: " .. tostring(format_err), "error")
 		end
 	end
 
@@ -919,7 +929,7 @@ function M.run(args, cfg, get_scope)
 		end
 	end
 
-	prescan_target_dirs(collected.assets, meta_by_path, collected.index_dir, run_cfg)
+	prescan_target_dirs(collected.assets, meta_by_path, collected.index_dir, folder_fmt)
 
 	local plan = M.plan(collected.assets, meta_by_path, collected.existing_set, run_cfg)
 	if #plan.ops == 0 then
@@ -938,7 +948,13 @@ function M.run(args, cfg, get_scope)
 	end
 
 	local res = M.commit_ops(plan.ops, {
-		exists = function(p) return fs.cha(Url(p)) ~= nil end,
+		stat = function(p)
+			local cha = fs.cha(Url(p))
+			if not cha then
+				return nil
+			end
+			return cha.is_dir and "dir" or "file"
+		end,
 		rename = function(a, b) return fs.rename(Url(a), Url(b)) end,
 		mkdir = function(d) return fs.create("dir", Url(d)) end,
 		rmdir = function(d) return fs.remove("dir", Url(d)) end,
