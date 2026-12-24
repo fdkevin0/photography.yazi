@@ -120,19 +120,83 @@ function M.has_displayable_meta(meta)
 	return false
 end
 
--- Split preview area into image rect and optional EXIF rect; auto-hides EXIF on short panes.
-local function split_area(area, cfg, row_count)
-	if not cfg.preview.show_exif or row_count <= 0 then
-		return area, nil
+local HUD_COMPACT_FIELDS = { "model", "focal", "aperture", "shutter", "iso" }
+
+function M.format_hud_top(meta, view_state, filename, zoom_scale, placeholder)
+	local vs = view_state or {}
+	local left = {}
+	if vs.total and vs.total > 0 then
+		left[#left + 1] = string.format("[%d/%d]", vs.pos or 1, vs.total)
 	end
-	if area.h < cfg.preview.min_image_height + row_count then
-		return area, nil
+	if vs.selected then
+		left[#left + 1] = "●"
 	end
+	if filename and filename ~= "" then
+		left[#left + 1] = filename
+	end
+
+	local parts = {}
+	if #left > 0 then
+		parts[#parts + 1] = table.concat(left, " ")
+	end
+
+	if M.has_displayable_meta(meta) then
+		local ph = placeholder or config.DEFAULTS.preview.placeholder
+		for _, key in ipairs(HUD_COMPACT_FIELDS) do
+			local _, val = M.format_field(meta, key, ph)
+			if val ~= ph then
+				parts[#parts + 1] = key == "iso" and ("ISO " .. val) or val
+			end
+		end
+	end
+
+	if zoom_scale and math.abs(zoom_scale - 1.0) > 0.01 then
+		parts[#parts + 1] = string.format("%.1fx", zoom_scale)
+	end
+	return table.concat(parts, "  ·  ")
+end
+
+function M.format_hud_hints(view_state)
+	local layout_hint = (view_state and view_state.filmstrip) and "f Fullscreen" or "f Filmstrip"
+	return "j/k Next/Prev  +/- Zoom  z Reset  Space Select  i HUD  " .. layout_hint .. "  ? Help  q Exit"
+end
+
+-- Split preview area for standard 3-pane mode or Lightbox HUD modes ("compact" | "full" | "clean").
+local function split_layout(area, cfg, view_state, row_count)
+	if not (view_state and view_state.lightbox) then
+		if not cfg.preview.show_exif or row_count <= 0 or area.h < cfg.preview.min_image_height + row_count then
+			return { img = area }
+		end
+		local rects = ui.Layout()
+			:direction(ui.Layout.VERTICAL)
+			:constraints({ ui.Constraint.Min(0), ui.Constraint.Length(row_count) })
+			:split(area)
+		return { img = rects[1], meta = rects[2] }
+	end
+
+	local hud_mode = view_state.hud_mode or cfg.lightbox.hud_mode
+	if hud_mode == "clean" or area.h < cfg.preview.min_image_height + 2 then
+		return { img = area }
+	end
+
+	if hud_mode == "full" and row_count > 0 and area.h >= cfg.preview.min_image_height + row_count + 2 then
+		local rects = ui.Layout()
+			:direction(ui.Layout.VERTICAL)
+			:constraints({
+				ui.Constraint.Length(1),
+				ui.Constraint.Min(0),
+				ui.Constraint.Length(row_count),
+				ui.Constraint.Length(1),
+			})
+			:split(area)
+		return { top = rects[1], img = rects[2], meta = rects[3], bottom = rects[4] }
+	end
+
 	local rects = ui.Layout()
 		:direction(ui.Layout.VERTICAL)
-		:constraints({ ui.Constraint.Min(0), ui.Constraint.Length(row_count) })
+		:constraints({ ui.Constraint.Length(1), ui.Constraint.Min(0), ui.Constraint.Length(1) })
 		:split(area)
-	return rects[1], rects[2]
+	return { top = rects[1], img = rects[2], bottom = rects[3] }
 end
 
 local function meta_widget(rows, cfg, area)
@@ -149,19 +213,31 @@ local function meta_widget(rows, cfg, area)
 	return ui.Text(lines)
 end
 
-local function render_view(job, img_url, img_rect, rows, meta_rect, cfg)
-	local _, err = ya.image_show(img_url, img_rect)
+local function render_view(job, img_url, layout, meta, rows, view_state, zoom_scale, cfg)
+	local _, err = ya.image_show(img_url, layout.img)
 	if err then
 		return ya.preview_widget(job, err)
 	end
-	if meta_rect then
-		ya.preview_widget(job, meta_widget(rows, cfg, meta_rect):area(meta_rect))
-	else
-		ya.preview_widget(job, {})
+
+	local widgets = {}
+	if layout.top then
+		local filename = job.file.name or tostring(job.file.url):match("[^/\\]+$") or ""
+		local top_text = M.format_hud_top(meta, view_state, filename, zoom_scale, cfg.preview.placeholder)
+		widgets[#widgets + 1] = ui.Line({ ui.Span(ui.truncate(top_text, { max = layout.top.w })) }):area(layout.top)
 	end
+	if layout.meta then
+		widgets[#widgets + 1] = meta_widget(rows, cfg, layout.meta):area(layout.meta)
+	end
+	if layout.bottom then
+		local hint_text = M.format_hud_hints(view_state)
+		widgets[#widgets + 1] = ui.Line({ ui.Span(ui.truncate(hint_text, { max = layout.bottom.w })):dim() })
+			:area(layout.bottom)
+	end
+
+	ya.preview_widget(job, widgets)
 end
 
-function M.peek(job, cfg, zoom_level)
+function M.peek(job, cfg, view_state)
 	local placeholder = cfg.preview.placeholder
 	local start = os.clock()
 	local cache_url = cache.file_cache_for(job.file)
@@ -175,6 +251,8 @@ function M.peek(job, cfg, zoom_level)
 	end
 
 	local has_meta = M.has_displayable_meta(meta)
+	local zoom_level = (view_state and view_state.zoom_level) or 0
+	local is_lightbox = view_state and view_state.lightbox == true
 
 	local function layout_for(scale)
 		local rows
@@ -185,24 +263,24 @@ function M.peek(job, cfg, zoom_level)
 		else
 			rows = {}
 		end
-		local img_rect, meta_rect = split_area(job.area, cfg, #rows)
-		return rows, img_rect, meta_rect
+		return rows, split_layout(job.area, cfg, view_state, #rows)
 	end
 
-	-- Active zoom skips image_delay for snappy +/- focus inspection and renders through the same pipeline.
-	if zoom_level and zoom_level ~= 0 then
-		local zoom_rows, zoom_rect, zoom_meta_rect = layout_for(zoom.scale_for(zoom_level, cfg.zoom.step))
-		local zoom_url, zoom_err = zoom.prepare(job.file, cache_url, zoom_rect, zoom_level, cfg)
+	-- Active zoom and Lightbox browsing skip image_delay for snappy inspection.
+	if zoom_level ~= 0 then
+		local scale = zoom.scale_for(zoom_level, cfg.zoom.step)
+		local zoom_rows, zoom_layout = layout_for(scale)
+		local zoom_url, zoom_err = zoom.prepare(job.file, cache_url, zoom_layout.img, zoom_level, cfg)
 		if zoom_url then
-			return render_view(job, zoom_url, zoom_rect, zoom_rows, zoom_meta_rect, cfg)
+			return render_view(job, zoom_url, zoom_layout, meta, zoom_rows, view_state, scale, cfg)
 		end
 		ya.notify { title = "Photography Zoom", content = tostring(zoom_err or "Zoom failed"), level = "error", timeout = 4 }
-	else
+	elseif not is_lightbox then
 		ya.sleep(math.max(0, rt.preview.image_delay / 1000 + start - os.clock()))
 	end
 
-	local rows, img_rect, meta_rect = layout_for(nil)
-	render_view(job, cache_url, img_rect, rows, meta_rect, cfg)
+	local rows, layout = layout_for(nil)
+	render_view(job, cache_url, layout, meta, rows, view_state, nil, cfg)
 end
 
 function M.preload(job, cfg)

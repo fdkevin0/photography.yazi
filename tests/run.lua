@@ -21,6 +21,7 @@ local preview = require(".preview")
 local zoom = require(".zoom")
 local sidecar = require(".sidecar")
 local rename = require(".rename")
+local lightbox = require(".lightbox")
 
 local passed, failed = 0, 0
 
@@ -272,11 +273,14 @@ local function with_yazi_env(opts, fn)
 		preview_widgets = {},
 		spotted_tables = {},
 		notifications = {},
+		emitted = {},
+		which_calls = {},
 		last_magick_args = nil,
 		exif_probe_calls = 0,
 		exif_batch_calls = 0,
 		confirm_answer = opts.confirm_answer ~= false,
 		which_on = opts.which_on,
+		which_seq = opts.which_seq,
 	}
 
 	local sync_state, json_store, json_seq = {}, {}, 0
@@ -301,6 +305,15 @@ local function with_yazi_env(opts, fn)
 	local orig_io_open = io.open
 	local plugin_ref
 
+	local folder_files = opts.folder_files or (opts.hovered and { opts.hovered } or {})
+	local selected_set = {}
+	for _, f in ipairs(folder_files) do
+		if not f.is_selected then
+			f.is_selected = function(self) return selected_set[tostring(self.url)] == true end
+		end
+	end
+	local init_ratio = opts.ratio or { 1, 4, 3 }
+
 	_G.Url = function(u)
 		if type(u) == "table" and u._s then
 			return make_url(u._s, { path = u.path, is_regular = u.spec.is_regular, is_search = u.spec.is_search })
@@ -309,6 +322,7 @@ local function with_yazi_env(opts, fn)
 	end
 	_G.Err = function(fmt, ...) return { _is_err = true, msg = string.format(fmt, ...) } end
 	_G.rt = {
+		mgr = { ratio = { init_ratio[1], init_ratio[2], init_ratio[3] } },
 		preview = { image_delay = 0, max_width = 1600, max_height = 1200, image_quality = 75 },
 		tasks = { image_alloc = 536870912, image_bound = { 5000, 5000 } },
 		term = { cell_size = function() return 10, 20 end },
@@ -316,7 +330,12 @@ local function with_yazi_env(opts, fn)
 	_G.th = { spot = { tbl_col = {}, tbl_cell = {} } }
 	_G.cx = {
 		active = {
-			current = { cwd = make_url(opts.cwd or "/shoot"), hovered = opts.hovered },
+			current = {
+				cwd = make_url(opts.cwd or "/shoot"),
+				hovered = opts.hovered or folder_files[1],
+				cursor = opts.cursor or 0,
+				files = folder_files,
+			},
 			selected = opts.selected or {},
 		},
 	}
@@ -336,11 +355,20 @@ local function with_yazi_env(opts, fn)
 					return self
 				end
 				function l:split(area)
-					local meta_h = self._c[2].len
-					return {
-						{ x = area.x, y = area.y, w = area.w, h = area.h - meta_h },
-						{ x = area.x, y = area.y + area.h - meta_h, w = area.w, h = meta_h },
-					}
+					local fixed = 0
+					for _, item in ipairs(self._c) do
+						if item.len then
+							fixed = fixed + item.len
+						end
+					end
+					local flex = math.max(0, area.h - fixed)
+					local out, y = {}, area.y
+					for i, item in ipairs(self._c) do
+						local h = item.len or flex
+						out[i] = { x = area.x, y = y, w = area.w, h = h }
+						y = y + h
+					end
+					return out
 				end
 				return l
 			end,
@@ -364,6 +392,7 @@ local function with_yazi_env(opts, fn)
 		end
 		return orig_io_open(path, mode)
 	end
+	local which_pos = 0
 	_G.ya = {
 		sync = function(f)
 			return function(...) return f(sync_state, ...) end
@@ -374,11 +403,20 @@ local function with_yazi_env(opts, fn)
 		notify = function(n) env.notifications[#env.notifications + 1] = n end,
 		confirm = function() return env.confirm_answer end,
 		which = function(spec)
-			if not env.which_on then
+			env.which_calls[#env.which_calls + 1] = { silent = spec.silent == true, count = #(spec.cands or {}) }
+			local target = env.which_on
+			if env.which_seq then
+				which_pos = which_pos + 1
+				target = env.which_seq[which_pos]
+				if type(target) == "function" then
+					target = target(env, spec)
+				end
+			end
+			if not target then
 				return nil
 			end
 			for i, cand in ipairs(spec.cands or {}) do
-				if cand.on == env.which_on then
+				if cand.on == target then
 					return i
 				end
 			end
@@ -414,7 +452,22 @@ local function with_yazi_env(opts, fn)
 		end,
 		spot_table = function(_job, t) env.spotted_tables[#env.spotted_tables + 1] = t end,
 		emit = function(action, args)
-			if action == "peek" and args.force and plugin_ref and env.peek_job then
+			env.emitted[#env.emitted + 1] = { action = action, args = args }
+			local cur = _G.cx.active.current
+			if action == "arrow" and #cur.files > 0 then
+				cur.cursor = math.max(0, math.min(#cur.files - 1, cur.cursor + (args[1] or 0)))
+				cur.hovered = cur.files[cur.cursor + 1]
+				if plugin_ref and env.peek_job and cur.hovered then
+					env.peek_job.file = cur.hovered
+					plugin_ref:peek(env.peek_job)
+				end
+			elseif action == "toggle" and cur.hovered then
+				local key = tostring(cur.hovered.url)
+				selected_set[key] = not selected_set[key]
+			elseif action == "peek" and args.force and plugin_ref and env.peek_job then
+				if cur.hovered then
+					env.peek_job.file = cur.hovered
+				end
 				plugin_ref:peek(env.peek_job)
 			end
 		end,
@@ -1100,6 +1153,131 @@ test(
 				"NKSC relocated with -1"
 			)
 			assert_eq(env.dirs["/shoot/NKSC_PARAM"], nil, "empty source NKSC_PARAM cleaned up")
+		end)
+	end
+)
+
+test("preview HUD formatting and lightbox HUD mode cycle", function()
+	assert_eq(lightbox.next_hud_mode("compact"), "full", "compact -> full")
+	assert_eq(lightbox.next_hud_mode("full"), "clean", "full -> clean")
+	assert_eq(lightbox.next_hud_mode("clean"), "compact", "clean -> compact")
+
+	local top = preview.format_hud_top(
+		{ Model = "NIKON Z 8", FocalLength = "50.0 mm", FNumber = 1.8, ExposureTime = "1/1000", ISO = 100 },
+		{ pos = 2, total = 10, selected = true },
+		"DSC_0734.NEF",
+		1.4
+	)
+	assert_eq(
+		top,
+		"[2/10] ● DSC_0734.NEF  ·  NIKON Z 8  ·  50.0 mm  ·  f/1.8  ·  1/1000s  ·  ISO 100  ·  1.4x",
+		"top HUD"
+	)
+	assert_true(preview.format_hud_hints({ filmstrip = false }):find("f Filmstrip", 1, true) ~= nil, "fullscreen hint")
+	assert_true(preview.format_hud_hints({ filmstrip = true }):find("f Fullscreen", 1, true) ~= nil, "filmstrip hint")
+end)
+
+test(
+	"Yazi 26.9.1 contract: Lightbox HUD fullscreen/filmstrip, HUD cycling, zoom, select, help, and error-safe ratio restore",
+	function()
+		local f1 =
+			{ url = make_url("/shoot/DSC_0001.NEF"), name = "DSC_0001.NEF", cha = { len = 100, mtime = 1, is_dir = false } }
+		local f2 =
+			{ url = make_url("/shoot/DSC_0002.NEF"), name = "DSC_0002.NEF", cha = { len = 100, mtime = 2, is_dir = false } }
+		local observed = {}
+
+		with_yazi_env({
+			ratio = { 1, 4, 3 },
+			folder_files = { f1, f2 },
+			setup_opts = { preview = { fields = { "model" }, min_image_height = 6 } },
+			exif_by_path = {
+				["/shoot/DSC_0001.NEF"] = {
+					Make = "NIKON",
+					Model = "Z8",
+					Orientation = 1,
+					JpgFromRaw = "(Binary data 1024 bytes)",
+				},
+				["/shoot/DSC_0002.NEF"] = {
+					Make = "NIKON",
+					Model = "Z8",
+					Orientation = 1,
+					JpgFromRaw = "(Binary data 1024 bytes)",
+				},
+			},
+			which_seq = {
+				-- 1. Initially entered fullscreen {0,0,1} + compact HUD (top + bottom = 2 widgets, img h = 18)
+				function(env)
+					observed.enter_ratio = { _G.rt.mgr.ratio[1], _G.rt.mgr.ratio[2], _G.rt.mgr.ratio[3] }
+					observed.compact_widgets = #env.preview_widgets[#env.preview_widgets]
+					observed.compact_img_h = env.shown_images[#env.shown_images].rect.h
+					return "i" -- cycle compact -> full
+				end,
+				function(env)
+					observed.full_widgets = #env.preview_widgets[#env.preview_widgets]
+					observed.full_img_h = env.shown_images[#env.shown_images].rect.h
+					return "i" -- cycle full -> clean
+				end,
+				function(env)
+					observed.clean_widgets = #env.preview_widgets[#env.preview_widgets]
+					observed.clean_img_h = env.shown_images[#env.shown_images].rect.h
+					return "i" -- cycle clean -> compact
+				end,
+				"f", -- toggle filmstrip {0,1,5}
+				function()
+					observed.filmstrip_ratio = { _G.rt.mgr.ratio[1], _G.rt.mgr.ratio[2], _G.rt.mgr.ratio[3] }
+					return "<Space>" -- toggle selection on f1
+				end,
+				function(env)
+					local top_line = env.preview_widgets[#env.preview_widgets][1]
+					observed.selected_hud = top_line._payload[1]._payload
+					return "+" -- zoom in
+				end,
+				function(env)
+					observed.zoomed_url = env.shown_images[#env.shown_images].url
+					return "j" -- next photo (f2)
+				end,
+				false, -- unmapped key -> ignored, stays in Lightbox
+				"?", -- open non-silent help popup
+				"z", -- pick reset zoom inside help popup
+				"q", -- exit Lightbox
+			},
+		}, function(plugin, env)
+			env.peek_job = { file = f1, area = { x = 0, y = 0, w = 80, h = 20 }, skip = 0, sig = 77, scope = "tab-1" }
+			plugin:entry({ args = { "view" } })
+
+			assert_eq(table.concat(observed.enter_ratio, ","), "0,0,1", "enters fullscreen ratio")
+			assert_eq(observed.compact_widgets, 2, "compact HUD renders top + bottom bars")
+			assert_eq(observed.compact_img_h, 18, "compact HUD reserves 2 rows")
+			assert_eq(observed.full_widgets, 3, "full HUD renders top + EXIF + bottom bars")
+			assert_eq(observed.full_img_h, 17, "full HUD reserves top + 1 EXIF + bottom")
+			assert_eq(observed.clean_widgets, 0, "clean HUD renders zero overlays")
+			assert_eq(observed.clean_img_h, 20, "clean HUD gives full height to photo")
+			assert_eq(table.concat(observed.filmstrip_ratio, ","), "0,1,5", "f switches to filmstrip ratio")
+			assert_true(observed.selected_hud:find("[1/2] ● DSC_0001.NEF", 1, true) ~= nil, "Space toggles ● indicator")
+			assert_true(observed.zoomed_url:match("%.zoom%.webp$") ~= nil, "+ zooms inside Lightbox")
+			assert_eq(tostring(_G.cx.active.current.hovered.url), "/shoot/DSC_0002.NEF", "j navigated to next photo")
+
+			local saw_silent, saw_help = false, false
+			for _, w in ipairs(env.which_calls) do
+				if w.silent then
+					saw_silent = true
+				else
+					saw_help = true
+				end
+			end
+			assert_true(saw_silent and saw_help, "uses silent Layer::Which for loop and non-silent for ? help")
+			assert_eq(table.concat(_G.rt.mgr.ratio, ","), "1,4,3", "original pane ratio restored on exit")
+		end)
+
+		-- Error safety: unexpected error inside loop still restores original ratio and notifies
+		with_yazi_env({
+			ratio = { 2, 3, 4 },
+			folder_files = { f1 },
+			which_seq = { function() error("simulated crash") end },
+		}, function(plugin, env)
+			plugin:entry({ args = { "view" } })
+			assert_eq(table.concat(_G.rt.mgr.ratio, ","), "2,3,4", "ratio restored even after crash")
+			assert_eq(env.notifications[#env.notifications].level, "error", "crash surfaced as error notification")
 		end)
 	end
 )

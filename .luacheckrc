@@ -3,7 +3,17 @@ std = "lua54"
 read_globals = {
 	"ya",
 	"cx",
-	"rt",
+	rt = {
+		other_fields = true,
+		fields = {
+			mgr = {
+				other_fields = true,
+				fields = {
+					ratio = { read_only = false, other_fields = true },
+				},
+			},
+		},
+	},
 	"th",
 	"ui",
 	"fs",
