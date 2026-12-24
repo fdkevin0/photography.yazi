@@ -1,68 +1,198 @@
-# raw-preview.yazi
+# photography.yazi
 
-A [Yazi](https://yazi-rs.github.io) plugin that previews RAW image files by extracting the embedded JPEG using [ExifTool](https://exiftool.org), and displays EXIF metadata alongside the image.
+A unified [Yazi](https://yazi-rs.github.io) plugin for photography workflows: fast RAW/JPEG preview with EXIF overlay, full EXIF Spotter (`Tab`), RAW-aware focus-check zoom, and transactional batch renaming with automatic sidecar synchronization.
 
 ## Features
 
-- Extracts the best available embedded preview (full-size JPEG, preview, or thumbnail) from RAW files
-- Pre-caches JPEG files through Yazi's image cache
-- Displays EXIF metadata: make, model, lens, shutter speed, aperture, ISO, focal length, resolution, date, and GPS coordinates
-- Caches both the preview image and metadata so repeated navigation is instant
-- Supports JPG, NEF, DNG, RW2, and any format with an embedded JPEG preview
+- **Fast RAW & JPEG Preview (`peek` / `preload`)**
+  - Extracts the best embedded JPEG (`JpgFromRaw2` / `JpgFromRaw` / `PreviewImage` / `ThumbnailImage`) in minimal ExifTool calls instead of slow full RAW demosaicing
+  - Displays configurable EXIF metadata alongside the image (make, model, lens with `LensModel → LensID → Lens` fallback, shutter speed, aperture, ISO, focal length with 35mm equivalent, orientation-aware resolution, date, GPS)
+  - Automatically hides the EXIF panel on short terminal panes and truncates long values cleanly
+  - Concurrency-safe unique temp files, atomic versioned `.meta` cache writes, and graceful degradation (broken/missing EXIF never blocks image display)
+  - Smart orientation handling that avoids double-rotating portrait JPEGs already rotated in-camera
+- **Detailed EXIF Spotter (`spot` via `Tab`)**
+  - Shows extended shooting metadata (EV, exposure program, metering mode, white balance, color space, shutter count, etc.) alongside standard file info
+- **RAW-Aware Focus-Check Zoom (`plugin photography -- zoom`)**
+  - Zooms into the center of RAW and JPEG photos (`+` / `-` / `0`) using cached full-resolution embedded JPEGs without invoking ImageMagick on raw sensor files, while preserving the bottom EXIF panel
+- **Transactional Batch Rename (`plugin photography -- rename`)**
+  - Single-pass batch `exiftool -j` scan across selected files (or the current directory if none are selected)
+  - Brand- and media-aware naming rules out of the box:
+    - **Sony** (`Make` contains `SONY`): `YYYY-MM-DD_HHMMSS_<ShutterCount>` (falls back gracefully if missing)
+    - **Nikon / Panasonic / other photos**: `YYYY-MM-DD_HHMMSS_<SubSecTimeOriginal>` (falls back gracefully if missing)
+    - **Videos (`.mov`, `.mp4`)**: `YYYY-MM-DD_HHMMSS` using `CreationDate → DateTimeOriginal → MediaCreateDate → CreateDate`
+  - **Synchronized Sidecar Renaming**: atomically binds primary files with Nikon NX Studio (`NKSC_PARAM/<file>.nksc`), XMP (`<file>.xmp` / `<stem>.xmp`), and DxO (`<file>.dop`) sidecars — preventing collision-counter drift or mismatched sidecars
+  - **RAW + JPG Pairing**: keeps same-shot RAW+JPG pairs aligned with the same collision suffix
+  - **Safe by Default**: idempotent on already-renamed files, resolves rename chains and cycles without overwriting, supports `--dry-run`, and requires `ya.confirm` approval before modifying disk
 
 ## Requirements
 
-- [ExifTool](https://exiftool.org) must be in `$PATH`
+- Yazi `>= 26.9.1`
+- [ExifTool](https://exiftool.org) in `$PATH` (required)
+- [ImageMagick (`magick`)](https://imagemagick.org) in `$PATH` (optional, only required for `zoom`)
 
 ```sh
 # macOS
-brew install exiftool
+brew install exiftool imagemagick
 
-# Arch
-pacman -S perl-image-exiftool
+# Arch Linux
+pacman -S perl-image-exiftool imagemagick
 
-# Debian/Ubuntu
-apt install libimage-exiftool-perl
+# Debian / Ubuntu
+apt install libimage-exiftool-perl imagemagick
 ```
 
 ## Installation
 
 ```sh
-ya pack -a fdkevin0/raw-preview
+ya pkg add fdkevin0/photography
 ```
 
 Or clone manually:
 
 ```sh
-git clone https://github.com/fdkevin0/raw-preview.yazi \
-    ~/.config/yazi/plugins/raw-preview.yazi
+git clone https://github.com/fdkevin0/photography.yazi \
+    ~/.config/yazi/plugins/photography.yazi
 ```
 
 ## Configuration
 
-Add to `~/.config/yazi/yazi.toml`:
+### 1. `~/.config/yazi/yazi.toml`
+
+Match explicit photo/RAW extensions (avoid matching `mime = "image/tiff"` globally so plain `.tif`/`.tiff` images keep using Yazi's built-in image previewer):
 
 ```toml
 [plugin]
 prepend_previewers = [
-    { mime = "image/jpeg", run = "raw-preview" },
-    { mime = "image/tiff", run = "raw-preview" },
-    { url = "*.RW2",  run = "raw-preview" },
+    { url = "*.{jpg,jpeg,jpe,nef,nrw,arw,rw2,dng,cr2,cr3,raf,orf,pef}", run = "photography" },
 ]
 
 prepend_preloaders = [
-    { mime = "image/jpeg", run = "raw-preview" },
-    { mime = "image/tiff", run = "raw-preview" },
-    { url = "*.RW2",  run = "raw-preview" },
+    { url = "*.{jpg,jpeg,jpe,nef,nrw,arw,rw2,dng,cr2,cr3,raf,orf,pef}", run = "photography" },
+]
+
+prepend_spotters = [
+    { url = "*.{jpg,jpeg,jpe,nef,nrw,arw,rw2,dng,cr2,cr3,raf,orf,pef}", run = "photography" },
 ]
 ```
 
-The `mime = "image/tiff"` rule covers NEF and DNG files (which Yazi detects as TIFF). The `url = "*.RW2"` rule is needed because RW2 files are not detected as TIFF.
+### 2. `~/.config/yazi/keymap.toml`
 
-Add additional rules for any other RAW formats you use, matched by MIME type or file extension.
+```toml
+# Interactive photography action menu (rename / dry-run / zoom)
+[[mgr.prepend_keymap]]
+on   = [ "<C-p>", "p" ]
+run  = "plugin photography"
+desc = "Photography menu"
 
-## How it works
+# Smart batch rename (selected files, or current directory)
+[[mgr.prepend_keymap]]
+on   = [ "<C-p>", "r" ]
+run  = "plugin photography -- rename"
+desc = "Smart rename photos, videos & sidecars"
 
-On first preview, the plugin runs ExifTool to read metadata and writes the image to Yazi's cache directory. JPEG files are cached directly. RAW files are cached by extracting their embedded JPEG first. Subsequent previews of the same file are served entirely from cache.
+# Dry-run rename preview without touching disk
+[[mgr.prepend_keymap]]
+on   = [ "<C-p>", "d" ]
+run  = "plugin photography -- rename --dry-run"
+desc = "Preview smart rename plan"
 
-For RW2 files, `JpgFromRaw2` is tried first, then `JpgFromRaw`, then `ThumbnailImage`. For all other formats, `JpgFromRaw`, `PreviewImage`, and `ThumbnailImage` are tried in order.
+# Optional filtered renames
+[[mgr.prepend_keymap]]
+on   = [ "<C-p>", "v" ]
+run  = "plugin photography -- rename --videos"
+desc = "Smart rename videos only"
+
+# RAW-aware focus-check zoom
+[[mgr.prepend_keymap]]
+on   = "+"
+run  = "plugin photography -- zoom 1"
+desc = "Zoom in photo"
+
+[[mgr.prepend_keymap]]
+on   = "-"
+run  = "plugin photography -- zoom -1"
+desc = "Zoom out photo"
+
+[[mgr.prepend_keymap]]
+on   = "="
+run  = "plugin photography -- zoom 0"
+desc = "Reset photo zoom"
+```
+
+### 3. `~/.config/yazi/init.lua` (Optional)
+
+All options have sensible defaults. Call `setup()` only if you want to customize them:
+
+```lua
+require("photography"):setup {
+    preview = {
+        show_exif = true,
+        min_image_height = 6,
+        label_width = 10,
+        placeholder = "—",
+        gps_format = "%+.5f",
+        fields = {
+            "make", "model", "lens", "shutter", "aperture",
+            "iso", "focal", "size", "date", "gps",
+        },
+    },
+    spot = {
+        width = 64,
+        height = 24,
+    },
+    zoom = {
+        step = 0.2,
+        min_level = -5,
+        max_level = 10,
+    },
+    rename = {
+        date_format = "%Y-%m-%d_%H%M%S",
+        suffix_sep = "_",
+        collision_sep = "-",
+        batch_chunk_size = 200,
+        sidecars = { "nksc", "xmp" }, -- extensible via sidecar_defs (e.g. Capture One, RawTherapee)
+        pair_raw_jpg = true,
+        lowercase_ext = false,
+        default_suffix = "subsec",    -- "subsec" | "shutter_count" | "none"
+        brand_suffix = {
+            sony = "shutter_count",
+        },
+    },
+}
+```
+
+## Architecture
+
+| Module | Responsibility |
+| :--- | :--- |
+| `main.lua` | Thin Yazi entrypoint (`setup`, `preload`, `peek`, `seek`, `spot`, `entry`) and top-level `ya.sync` bridges |
+| `util.lua` | Pure path utilities and structured async Command runner |
+| `config.lua` | Sendable-safe default configuration and deep-merge resolver |
+| `exif.lua` | Single-pass ExifTool probe, chunked batch rename scan, preview extraction, and safe orientation check |
+| `cache.lua` | Concurrency-safe temp files, atomic versioned `.meta` persistence, and decoupled image/EXIF caching |
+| `preview.lua` | Unified Previewer, Preloader, responsive EXIF overlay, and `Tab` Spotter |
+| `zoom.lua` | Pure orientation-aware geometry and center-crop focus-check generator over cached full-res embedded JPEGs |
+| `sidecar.lua` | Declarative sidecar discovery and linked target mapping (`sidecar_defs`) |
+| `rename.lua` | Pure deterministic rename planner (collision/cycle resolution) + transactional `ya.confirm` executor |
+
+## Development & Testing
+
+Pure-Lua unit tests cover configuration merging, EXIF normalization, double-rotation guards, declarative sidecar discovery, transactional rename planning/rollback, and strict Yazi `26.9.1` API contract checks:
+
+```sh
+lua5.4 tests/run.lua
+```
+
+## Troubleshooting
+
+- **Stale cache after upgrading or changing config**: remove Yazi's preview cache directory (default `~/.cache/yazi`, or your configured `preview.cache_dir` in `yazi.toml`) to rebuild cached previews and `.meta` files.
+- **Inspect runtime errors**: launch Yazi with debug logging enabled and inspect the log file:
+
+```sh
+YAZI_LOG=debug yazi
+# Log path on Unix/macOS: ~/.local/state/yazi/yazi.log
+```
+
+## License
+
+[MIT](LICENSE)
