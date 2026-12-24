@@ -53,7 +53,7 @@ local function refresh_peek(url)
 end
 
 -- Execute a single Lightbox action. Returns false when Lightbox should exit, true otherwise.
-function M.dispatch(action, session, cfg, bridge)
+local function dispatch(action, session, cfg, bridge)
 	if action == "quit" then
 		return false
 	elseif action == "next" then
@@ -82,7 +82,7 @@ function M.dispatch(action, session, cfg, bridge)
 		local chosen_idx = ya.which { cands = HELP_CANDS, silent = false }
 		local chosen = chosen_idx and HELP_CANDS[chosen_idx]
 		if chosen then
-			return M.dispatch(chosen.action, session, cfg, bridge)
+			return dispatch(chosen.action, session, cfg, bridge)
 		end
 	end
 	return true
@@ -94,7 +94,16 @@ function M.run(cfg, bridge)
 		hud_mode = cfg.lightbox.hud_mode,
 		filmstrip = false,
 	}
-	if not bridge.enter(cfg.lightbox.fullscreen_ratio, session.hud_mode) then
+	local entered, reason = bridge.enter(cfg.lightbox.fullscreen_ratio, session.hud_mode)
+	if not entered then
+		if reason == "empty" then
+			ya.notify {
+				title = "Photography Lightbox",
+				content = "No file to preview in Lightbox.",
+				level = "warn",
+				timeout = 4,
+			}
+		end
 		return
 	end
 
@@ -105,7 +114,7 @@ function M.run(cfg, bridge)
 		while true do
 			local idx = ya.which { cands = M.KEYS, silent = true }
 			local chosen = idx and M.KEYS[idx]
-			if chosen and not M.dispatch(chosen.action, session, cfg, bridge) then
+			if chosen and not dispatch(chosen.action, session, cfg, bridge) then
 				break
 			end
 		end

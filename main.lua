@@ -5,13 +5,17 @@
 
 local M = {}
 
+local function copy_ratio(r) return { r[1], r[2], r[3] } end
+
+local function hovered_url()
+	local h = cx.active and cx.active.current and cx.active.current.hovered
+	return h and Url(h.url) or nil
+end
+
 -- All ya.sync() blocks MUST live at the top level and exchange only Sendable values.
 local get_opts = ya.sync(function(state) return state._opts end)
 
-local get_hovered_url = ya.sync(function()
-	local h = cx.active and cx.active.current and cx.active.current.hovered
-	return h and Url(h.url) or nil
-end)
+local get_hovered_url = ya.sync(hovered_url)
 
 local get_view_state = ya.sync(function(state, url_key)
 	local zoom_level = state._zoom_key == url_key and (state._zoom_level or 0) or 0
@@ -52,31 +56,32 @@ end)
 
 local lightbox_enter = ya.sync(function(state, ratio, hud_mode)
 	if state._lightbox then
-		return false
+		return false, "active"
 	end
-	local cur_ratio = rt.mgr.ratio
-	state._saved_ratio = { cur_ratio[1], cur_ratio[2], cur_ratio[3] }
-	rt.mgr.ratio = { ratio[1], ratio[2], ratio[3] }
+	if not hovered_url() then
+		return false, "empty"
+	end
+	local saved = copy_ratio(rt.mgr.ratio)
+	rt.mgr.ratio = copy_ratio(ratio)
+	state._saved_ratio = saved
 	state._lightbox = true
 	state._filmstrip = false
 	state._hud_mode = hud_mode
-	return true
+	return true, nil
 end)
 
 local lightbox_apply = ya.sync(function(state, ratio, hud_mode, filmstrip)
 	if ratio then
-		rt.mgr.ratio = { ratio[1], ratio[2], ratio[3] }
+		rt.mgr.ratio = copy_ratio(ratio)
 	end
 	state._hud_mode = hud_mode
 	state._filmstrip = filmstrip == true
-	local h = cx.active and cx.active.current and cx.active.current.hovered
-	return h and Url(h.url) or nil
+	return hovered_url()
 end)
 
 local lightbox_exit = ya.sync(function(state, reset_zoom)
 	if state._saved_ratio then
-		local r = state._saved_ratio
-		rt.mgr.ratio = { r[1], r[2], r[3] }
+		rt.mgr.ratio = copy_ratio(state._saved_ratio)
 		state._saved_ratio = nil
 	end
 	state._lightbox = false

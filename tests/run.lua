@@ -1265,8 +1265,25 @@ test(
 					saw_help = true
 				end
 			end
+			local resize_count = 0
+			for _, ev in ipairs(env.emitted) do
+				if ev.action == "app:resize" then
+					resize_count = resize_count + 1
+				end
+			end
+			assert_eq(resize_count, 3, "app:resize emitted on enter, filmstrip toggle, and exit")
 			assert_true(saw_silent and saw_help, "uses silent Layer::Which for loop and non-silent for ? help")
 			assert_eq(table.concat(_G.rt.mgr.ratio, ","), "1,4,3", "original pane ratio restored on exit")
+		end)
+
+		-- Empty directory guard: warns and leaves pane ratio untouched without entering Lightbox
+		with_yazi_env({
+			ratio = { 1, 4, 3 },
+			folder_files = {},
+		}, function(plugin, env)
+			plugin:entry({ args = { "view" } })
+			assert_eq(table.concat(_G.rt.mgr.ratio, ","), "1,4,3", "empty dir leaves ratio untouched")
+			assert_eq(env.notifications[#env.notifications].level, "warn", "empty dir warns cleanly")
 		end)
 
 		-- Error safety: unexpected error inside loop still restores original ratio and notifies

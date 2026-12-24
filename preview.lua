@@ -123,12 +123,13 @@ end
 local HUD_COMPACT_FIELDS = { "model", "focal", "aperture", "shutter", "iso" }
 
 function M.format_hud_top(meta, view_state, filename, zoom_scale, placeholder)
-	local vs = view_state or {}
+	view_state = view_state or {}
+	placeholder = placeholder or config.DEFAULTS.preview.placeholder
 	local left = {}
-	if vs.total and vs.total > 0 then
-		left[#left + 1] = string.format("[%d/%d]", vs.pos or 1, vs.total)
+	if view_state.total and view_state.total > 0 then
+		left[#left + 1] = string.format("[%d/%d]", view_state.pos or 1, view_state.total)
 	end
-	if vs.selected then
+	if view_state.selected then
 		left[#left + 1] = "●"
 	end
 	if filename and filename ~= "" then
@@ -141,10 +142,9 @@ function M.format_hud_top(meta, view_state, filename, zoom_scale, placeholder)
 	end
 
 	if M.has_displayable_meta(meta) then
-		local ph = placeholder or config.DEFAULTS.preview.placeholder
 		for _, key in ipairs(HUD_COMPACT_FIELDS) do
-			local _, val = M.format_field(meta, key, ph)
-			if val ~= ph then
+			local _, val = M.format_field(meta, key, placeholder)
+			if val ~= placeholder then
 				parts[#parts + 1] = key == "iso" and ("ISO " .. val) or val
 			end
 		end
@@ -161,16 +161,17 @@ function M.format_hud_hints(view_state)
 	return "j/k Next/Prev  +/- Zoom  z Reset  Space Select  i HUD  " .. layout_hint .. "  ? Help  q Exit"
 end
 
+local function vsplit(area, constraints)
+	return ui.Layout():direction(ui.Layout.VERTICAL):constraints(constraints):split(area)
+end
+
 -- Split preview area for standard 3-pane mode or Lightbox HUD modes ("compact" | "full" | "clean").
 local function split_layout(area, cfg, view_state, row_count)
 	if not (view_state and view_state.lightbox) then
 		if not cfg.preview.show_exif or row_count <= 0 or area.h < cfg.preview.min_image_height + row_count then
 			return { img = area }
 		end
-		local rects = ui.Layout()
-			:direction(ui.Layout.VERTICAL)
-			:constraints({ ui.Constraint.Min(0), ui.Constraint.Length(row_count) })
-			:split(area)
+		local rects = vsplit(area, { ui.Constraint.Min(0), ui.Constraint.Length(row_count) })
 		return { img = rects[1], meta = rects[2] }
 	end
 
@@ -180,22 +181,16 @@ local function split_layout(area, cfg, view_state, row_count)
 	end
 
 	if hud_mode == "full" and row_count > 0 and area.h >= cfg.preview.min_image_height + row_count + 2 then
-		local rects = ui.Layout()
-			:direction(ui.Layout.VERTICAL)
-			:constraints({
-				ui.Constraint.Length(1),
-				ui.Constraint.Min(0),
-				ui.Constraint.Length(row_count),
-				ui.Constraint.Length(1),
-			})
-			:split(area)
+		local rects = vsplit(area, {
+			ui.Constraint.Length(1),
+			ui.Constraint.Min(0),
+			ui.Constraint.Length(row_count),
+			ui.Constraint.Length(1),
+		})
 		return { top = rects[1], img = rects[2], meta = rects[3], bottom = rects[4] }
 	end
 
-	local rects = ui.Layout()
-		:direction(ui.Layout.VERTICAL)
-		:constraints({ ui.Constraint.Length(1), ui.Constraint.Min(0), ui.Constraint.Length(1) })
-		:split(area)
+	local rects = vsplit(area, { ui.Constraint.Length(1), ui.Constraint.Min(0), ui.Constraint.Length(1) })
 	return { top = rects[1], img = rects[2], bottom = rects[3] }
 end
 
