@@ -56,6 +56,43 @@ function M.file_ext(path_or_url)
 	return ext and ext:lower() or ""
 end
 
+-- Yazi 26.9.1 exposes fs.write but not fs.read; read small local files via io.open.
+function M.read_file(path, mode)
+	local f = io.open(path, mode or "r")
+	if not f then
+		return nil
+	end
+	local raw = f:read("*a")
+	f:close()
+	if not raw or raw == "" then
+		return nil
+	end
+	return raw
+end
+
+function M.commit_temp(tmp, target)
+	local ok, err = fs.rename(tmp, target)
+	if not ok then
+		fs.remove("file", tmp)
+		return false, err
+	end
+	return true, nil
+end
+
+-- Atomically produce and commit `target` via a unique sibling temp file, cleaning up on any failure.
+function M.atomic_replace(target, tmp_hint, producer)
+	local tmp, err = fs.unique("file", Url(tmp_hint))
+	if not tmp then
+		return false, "Failed to allocate temp file: " .. tostring(err)
+	end
+	local ok, prod_err = producer(tmp)
+	if not ok then
+		fs.remove("file", tmp)
+		return false, prod_err
+	end
+	return M.commit_temp(tmp, target)
+end
+
 -- Run an external binary via Yazi's async Command API.
 -- Returns (output_table?, err_string?, spawn_failed: boolean)
 function M.run_cmd(bin, args, allow_nonzero_stdout)

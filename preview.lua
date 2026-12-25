@@ -108,12 +108,13 @@ function M.format_field(meta, key, placeholder, cfg)
 	return spec.label, text
 end
 
-local function build_rows(meta, fields, zoom_scale, placeholder, cfg)
+local function build_rows(meta, fields, zoom_scale, placeholder, cfg, skip_all_empty)
 	local rows = {}
 	for _, key in ipairs(fields or {}) do
 		local spec = M.FIELD_SPECS[key]
 		local label, val = M.format_field(meta, key, placeholder, cfg)
-		if not (spec and spec.omit_empty and val == placeholder) then
+		local omit = val == placeholder and (skip_all_empty or (spec and spec.omit_empty))
+		if not omit then
 			rows[#rows + 1] = { label = label, value = val }
 		end
 	end
@@ -296,15 +297,16 @@ function M.peek(job, cfg, view_state)
 		return ya.preview_widget(job, err or Err("Failed to generate preview"))
 	end
 
+	local has_exif = M.has_displayable_meta(meta)
 	meta = attach_nksc(meta, job.file.url, cfg)
-	local has_meta = M.has_displayable_meta(meta)
+	local has_meta = has_exif or M.has_displayable_meta(meta)
 	local zoom_level = (view_state and view_state.zoom_level) or 0
 	local is_lightbox = view_state and view_state.lightbox == true
 
 	local function layout_for(scale)
 		local rows
 		if has_meta then
-			rows = build_rows(meta, cfg.preview.fields, scale, placeholder, cfg)
+			rows = build_rows(meta, cfg.preview.fields, scale, placeholder, cfg, not has_exif)
 		elseif scale then
 			rows = { { label = "Zoom", value = string.format("%.1fx", scale) } }
 		else

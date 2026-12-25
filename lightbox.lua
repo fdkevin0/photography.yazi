@@ -95,9 +95,9 @@ local function dispatch(item, session, cfg, bridge)
 	elseif action == "rate" then
 		apply_mark({ rating = item.value }, cfg, bridge)
 	elseif action == "label" then
-		local lbl = nksc.pick_label(cfg)
-		if lbl ~= nil then
-			apply_mark({ label = lbl }, cfg, bridge)
+		local label = nksc.pick_label(cfg)
+		if label ~= nil then
+			apply_mark({ label = label }, cfg, bridge)
 		end
 	elseif action == "zoom_in" then
 		refresh_peek(bridge.step_zoom(1, cfg.zoom.min_level, cfg.zoom.max_level))

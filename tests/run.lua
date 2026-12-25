@@ -1545,8 +1545,9 @@ test(
 			end
 			assert_true(saw_spot_label, "Spotter displays NKSC Label")
 
-			-- Batch `mark` across selected files
-			_G.cx.active.selected = { f1, f2 }
+			-- Batch `mark` across mixed local + SFTP selection updates local files and reports skipped non-local count
+			local remote = { url = make_url("sftp://nas//photos/remote.nef"), cha = { len = 10, mtime = 1, is_dir = false } }
+			_G.cx.active.selected = { f1, f2, remote }
 			plugin:entry({ args = { "mark", rating = 5, label = 9 } })
 			local p1 = nksc.parse(env.files["/shoot/NKSC_PARAM/DSC_0001.NEF.nksc"], config.resolve())
 			local p2 = nksc.parse(env.files["/shoot/NKSC_PARAM/DSC_0002.NEF.nksc"], config.resolve())
@@ -1554,7 +1555,20 @@ test(
 			assert_eq(p1.label, 9, "batch mark updated f1 label")
 			assert_eq(p2.rating, 5, "batch mark created f2 NKSC rating")
 			assert_eq(p2.label, 9, "batch mark created f2 NKSC label")
+			local batch_notice = env.notifications[#env.notifications]
+			assert_eq(batch_notice.level, "warn", "mixed local+SFTP batch mark warns about skipped non-local")
+			assert_true(batch_notice.content:find("1 non-local skipped", 1, true) ~= nil, "reports skipped non-local count")
 			_G.cx.active.selected = {}
+
+			-- EXIF-less JPEG with NKSC rating shows only Rating row (zero empty '—' EXIF placeholder rows)
+			local bare_jpg =
+				{ url = make_url("/shoot/bare.jpg"), name = "bare.jpg", cha = { len = 50, mtime = 5, is_dir = false } }
+			env.files["/shoot/bare.jpg"] = "JPEG_NO_EXIF"
+			_G.cx.active.current.hovered = bare_jpg
+			plugin:entry({ args = { "mark", rating = 3 } })
+			plugin:peek({ file = bare_jpg, area = job.area, skip = 0, sig = 89, scope = "tab-1" })
+			local bare_lines = env.preview_widgets[#env.preview_widgets][1]._payload
+			assert_eq(#bare_lines, 1, "EXIF-less rated JPEG renders only Rating row without 10 placeholder rows")
 
 			-- Video allows rating, rejects color label (per Nikon NX Studio spec)
 			_G.cx.active.current.hovered = vid
@@ -1571,8 +1585,7 @@ test(
 			_G.cx.active.current.hovered = txt
 			plugin:entry({ args = { "mark", rating = 1 } })
 			assert_eq(env.files["/shoot/NKSC_PARAM/notes.txt.nksc"], nil, "non-media file rejected")
-			_G.cx.active.current.hovered =
-				{ url = make_url("sftp://nas//photos/remote.nef"), cha = { len = 10, mtime = 1, is_dir = false } }
+			_G.cx.active.current.hovered = remote
 			plugin:entry({ args = { "mark", rating = 1 } })
 			assert_eq(env.notifications[#env.notifications].level, "warn", "SFTP VFS file rejected")
 		end)

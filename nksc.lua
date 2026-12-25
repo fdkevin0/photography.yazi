@@ -357,13 +357,29 @@ local function parse_int_in_range(raw, min_v, max_v)
 	return nil
 end
 
-function M.sidecar_path(photo_path, cfg)
+local function sidecar_path_for(photo_path, cfg)
 	local dir, name = util.split_dir_name(photo_path)
-	local def = cfg and cfg.rename and cfg.rename.sidecar_defs and cfg.rename.sidecar_defs.nksc
-		or config.DEFAULTS.rename.sidecar_defs.nksc
-	local subdir = (def and type(def.subdir) == "string" and def.subdir ~= "") and def.subdir or "NKSC_PARAM"
-	local ext = (def and type(def.ext) == "string" and def.ext ~= "") and def.ext or "nksc"
+	local default_def = config.DEFAULTS.rename.sidecar_defs.nksc
+	local def = (cfg and cfg.rename and cfg.rename.sidecar_defs and cfg.rename.sidecar_defs.nksc) or default_def
+	local subdir = default_def.subdir
+	if type(def.subdir) == "string" and def.subdir ~= "" then
+		subdir = def.subdir
+	end
+	local ext = default_def.ext
+	if type(def.ext) == "string" and def.ext ~= "" then
+		ext = def.ext
+	end
 	return util.join_path(util.join_path(dir, subdir), name .. "." .. ext)
+end
+
+local function build_xmlpackets_block(rating, label_name)
+	local b64 = M.base64_encode(build_embedded_xmp(rating, label_name), 76, "&#xA;")
+	return table.concat({
+		'   <ast:XMLPackets rdf:parseType="Resource">',
+		"    <rdf:value>" .. b64 .. "</rdf:value>",
+		"    <astype:Type>Binary</astype:Type>",
+		"   </ast:XMLPackets>",
+	}, "\n")
 end
 
 -- Parse NKSC XML into `{ rating = -1..5 | nil, label = 0..9 | nil, label_name = string | nil }`.
@@ -380,9 +396,9 @@ function M.parse(xml, cfg)
 	local xmp_rating, xmp_label, xmp_label_str
 	local vs, ve = find_xmlpackets_value_span(xml)
 	if vs then
-		local decoded, berr = M.base64_decode(xml:sub(vs, ve))
+		local decoded, decode_err = M.base64_decode(xml:sub(vs, ve))
 		if not decoded then
-			return nil, "Corrupt ast:XMLPackets Base64: " .. tostring(berr)
+			return nil, "Corrupt ast:XMLPackets Base64: " .. tostring(decode_err)
 		end
 		xmp_rating = parse_int_in_range(find_rdf_prop(decoded, "xmp:Rating"), -1, 5)
 		local raw_label = find_rdf_prop(decoded, "xmp:Label")
@@ -451,14 +467,13 @@ end
 
 -- Create a minimal valid NX Studio .nksc document from scratch.
 function M.create_document(changes, cfg)
-	local valid, verr = validate_changes(changes)
+	local valid, valid_err = validate_changes(changes)
 	if not valid then
-		return nil, verr
+		return nil, valid_err
 	end
 	local rating = valid.rating or 0
 	local label = valid.label or 0
 	local label_name = label > 0 and label_name_for(label, cfg) or nil
-	local embedded_b64 = M.base64_encode(build_embedded_xmp(rating, label_name), 76, "&#xA;")
 	return table.concat({
 		'<?xpacket begin="' .. UTF8_BOM .. '" id="W5M0MpCehiHzreSzNTczkc9d"?>',
 		'<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 6.0.0">',
@@ -471,10 +486,7 @@ function M.create_document(changes, cfg)
 		"   <sdc:about>nikon sidecar/1.0</sdc:about>",
 		"   <sdc:appname>photography.yazi</sdc:appname>",
 		"   <sdc:appversion>1.0</sdc:appversion>",
-		'   <ast:XMLPackets rdf:parseType="Resource">',
-		"    <rdf:value>" .. embedded_b64 .. "</rdf:value>",
-		"    <astype:Type>Binary</astype:Type>",
-		"   </ast:XMLPackets>",
+		build_xmlpackets_block(rating, label_name),
 		"   <nine:Label>" .. tostring(label) .. "</nine:Label>",
 		"   <nine:Rating>" .. tostring(rating) .. "</nine:Rating>",
 		"  </rdf:Description>",
@@ -488,9 +500,9 @@ end
 local function patch_xmlpackets(xml, valid, cfg)
 	local vs, ve = find_xmlpackets_value_span(xml)
 	if vs then
-		local decoded, berr = M.base64_decode(xml:sub(vs, ve))
+		local decoded, decode_err = M.base64_decode(xml:sub(vs, ve))
 		if not decoded or not find_rdf_description_open(decoded) then
-			return nil, "Corrupt ast:XMLPackets payload: " .. tostring(berr or "missing rdf:Description")
+			return nil, "Corrupt ast:XMLPackets payload: " .. tostring(decode_err or "missing rdf:Description")
 		end
 		if valid.rating ~= nil then
 			decoded = set_rdf_prop(decoded, "xmp", "Rating", NS.xmp, valid.rating)
@@ -512,37 +524,32 @@ local function patch_xmlpackets(xml, valid, cfg)
 		return xml:sub(1, vs - 1) .. reencoded .. xml:sub(ve + 1)
 	end
 
-	local existing_rating = valid.rating ~= nil and valid.rating
-		or parse_int_in_range(find_rdf_prop(xml, "nine:Rating"), -1, 5)
-		or 0
-	local existing_label = valid.label ~= nil and valid.label
-		or parse_int_in_range(find_rdf_prop(xml, "nine:Label"), 0, 9)
-		or 0
+	local existing_rating = valid.rating
+	if existing_rating == nil then
+		existing_rating = parse_int_in_range(find_rdf_prop(xml, "nine:Rating"), -1, 5) or 0
+	end
+	local existing_label = valid.label
+	if existing_label == nil then
+		existing_label = parse_int_in_range(find_rdf_prop(xml, "nine:Label"), 0, 9) or 0
+	end
 	local eff_label_name = existing_label > 0 and label_name_for(existing_label, cfg) or nil
-	local b64 = M.base64_encode(build_embedded_xmp(existing_rating, eff_label_name), 76, "&#xA;")
 	local out = ensure_xmlns(ensure_xmlns(xml, "ast", NS.ast), "astype", NS.astype)
-	local pkt = table.concat({
-		'   <ast:XMLPackets rdf:parseType="Resource">',
-		"    <rdf:value>" .. b64 .. "</rdf:value>",
-		"    <astype:Type>Binary</astype:Type>",
-		"   </ast:XMLPackets>\n",
-	}, "\n")
-	return append_to_rdf_description(out, pkt)
+	return append_to_rdf_description(out, build_xmlpackets_block(existing_rating, eff_label_name) .. "\n")
 end
 
 -- Surgically patch rating and/or label inside an existing .nksc XML without disturbing edits.
 function M.patch(xml, changes, cfg)
-	local valid, verr = validate_changes(changes)
+	local valid, valid_err = validate_changes(changes)
 	if not valid then
-		return nil, verr
+		return nil, valid_err
 	end
 	if type(xml) ~= "string" or not find_rdf_description_open(xml) then
 		return nil, "Invalid NKSC XML: missing rdf:Description"
 	end
 
-	local out, perr = patch_xmlpackets(xml, valid, cfg)
+	local out, patch_err = patch_xmlpackets(xml, valid, cfg)
 	if not out then
-		return nil, perr
+		return nil, patch_err
 	end
 
 	if valid.rating ~= nil then
@@ -573,8 +580,14 @@ end
 
 function M.format_label(label, cfg, label_name)
 	if type(label) == "number" and label >= 1 and label <= 9 then
-		local name = (type(label_name) == "string" and label_name ~= "") and label_name or label_name_for(label, cfg)
-		return name and string.format("[%d %s]", label, name) or string.format("[%d]", label)
+		local name = label_name
+		if type(name) ~= "string" or name == "" then
+			name = label_name_for(label, cfg)
+		end
+		if name then
+			return string.format("[%d %s]", label, name)
+		end
+		return string.format("[%d]", label)
 	end
 	if type(label_name) == "string" and label_name ~= "" then
 		return "[" .. label_name .. "]"
@@ -598,17 +611,22 @@ local function format_summary(mark, cfg)
 	return #parts > 0 and table.concat(parts, " ") or nil
 end
 
-local function media_kind(path, cfg)
+local function build_media_sets(cfg)
+	return {
+		photo = config.to_set(cfg.rename.photo_exts),
+		video = config.to_set(cfg.rename.video_exts),
+	}
+end
+
+local function media_kind(path, media_sets)
 	local ext = util.file_ext(path)
 	if ext == "" then
 		return nil
 	end
-	local photo_set = config.to_set(cfg.rename.photo_exts)
-	if photo_set[ext] then
+	if media_sets.photo[ext] then
 		return "photo"
 	end
-	local video_set = config.to_set(cfg.rename.video_exts)
-	if video_set[ext] then
+	if media_sets.video[ext] then
 		return "video"
 	end
 	return nil
@@ -619,86 +637,73 @@ function M.read(photo_path, cfg)
 	if type(photo_path) ~= "string" or photo_path == "" then
 		return nil
 	end
-	local sc_path = M.sidecar_path(photo_path, cfg)
-	local f = io.open(sc_path, "rb")
-	if not f then
-		return nil
-	end
-	local raw = f:read("*a")
-	f:close()
-	if not raw or raw == "" then
+	local raw = util.read_file(sidecar_path_for(photo_path, cfg), "rb")
+	if not raw then
 		return nil
 	end
 	local parsed = M.parse(raw, cfg)
+	if not parsed then
+		return nil
+	end
 	return parsed
 end
 
--- Atomically write rating/label updates to `<dir>/NKSC_PARAM/<file>.nksc`.
-function M.write(photo_path, changes, cfg)
+local function write_sidecar(photo_path, changes, cfg, media_sets)
 	if type(photo_path) ~= "string" or photo_path == "" then
 		return nil, "Cannot write NKSC sidecar: missing local file path"
 	end
-	local kind = media_kind(photo_path, cfg)
+	local kind = media_kind(photo_path, media_sets)
 	if not kind then
 		return nil, "Unsupported file type for NKSC sidecar: " .. select(2, util.split_dir_name(photo_path))
 	end
-	local valid, verr = validate_changes(changes)
+	local valid, valid_err = validate_changes(changes)
 	if not valid then
-		return nil, verr
+		return nil, valid_err
 	end
 	if kind == "video" and valid.label ~= nil then
 		return nil, "NKSC color labels (0-9) are only supported on photos"
 	end
 
-	local sc_path = M.sidecar_path(photo_path, cfg)
-	local sc_dir = util.split_dir_name(sc_path)
+	local sidecar_path = sidecar_path_for(photo_path, cfg)
+	local sidecar_dir = util.split_dir_name(sidecar_path)
+	local existing = util.read_file(sidecar_path, "rb")
 
-	local existing
-	local f = io.open(sc_path, "rb")
-	if f then
-		existing = f:read("*a")
-		f:close()
-	end
-
-	local new_xml, perr
-	if existing and existing ~= "" then
-		new_xml, perr = M.patch(existing, valid, cfg)
+	local new_xml, build_err
+	if existing then
+		new_xml, build_err = M.patch(existing, valid, cfg)
 	else
-		new_xml, perr = M.create_document(valid, cfg)
+		new_xml, build_err = M.create_document(valid, cfg)
 	end
 	if not new_xml then
-		return nil, perr
+		return nil, build_err
 	end
 
-	local dir_url = Url(sc_dir)
+	local dir_url = Url(sidecar_dir)
 	local dir_cha = fs.cha(dir_url)
 	if dir_cha and not dir_cha.is_dir then
-		return nil, "Cannot create NKSC directory (file exists): " .. sc_dir
+		return nil, "Cannot create NKSC directory (file exists): " .. sidecar_dir
 	end
 	if not dir_cha then
-		local ok_dir, derr = fs.create("dir_all", dir_url)
+		local ok_dir, dir_err = fs.create("dir_all", dir_url)
 		if not ok_dir then
-			return nil, "Failed to create NKSC directory: " .. tostring(derr)
+			return nil, "Failed to create NKSC directory: " .. tostring(dir_err)
 		end
 	end
 
-	local tmp_url, uerr = fs.unique("file", Url(sc_path .. ".tmp"))
-	if not tmp_url then
-		return nil, "Failed to allocate temp NKSC file: " .. tostring(uerr)
-	end
-	local ok_w, werr = fs.write(tmp_url, new_xml)
-	if not ok_w then
-		fs.remove("file", tmp_url)
-		return nil, "Failed to write NKSC temp file: " .. tostring(werr)
-	end
-	local ok_r, rerr = fs.rename(tmp_url, Url(sc_path))
-	if not ok_r then
-		fs.remove("file", tmp_url)
-		return nil, "Failed to replace NKSC file: " .. tostring(rerr)
+	local ok_write, write_err = util.atomic_replace(
+		Url(sidecar_path),
+		sidecar_path .. ".tmp",
+		function(tmp) return fs.write(tmp, new_xml) end
+	)
+	if not ok_write then
+		return nil, "Failed to save NKSC file: " .. tostring(write_err)
 	end
 
 	return M.parse(new_xml, cfg), nil
 end
+
+-- Atomically write rating/label updates to `<dir>/NKSC_PARAM/<file>.nksc`.
+function M.write(photo_path, changes, cfg) return write_sidecar(photo_path, changes, cfg, build_media_sets(cfg)) end
 
 local function label_picker_cands(cfg)
 	local cands = { { on = "0", desc = "Clear color label", label = 0 } }
@@ -737,8 +742,8 @@ local function pick_interactive_mark(cfg)
 		return nil
 	end
 	if chosen.pick_label then
-		local lbl = M.pick_label(cfg)
-		return lbl ~= nil and { label = lbl } or nil
+		local label = M.pick_label(cfg)
+		return label ~= nil and { label = label } or nil
 	end
 	return { rating = chosen.rating }
 end
@@ -752,51 +757,52 @@ end
 
 local function resolve_targets(scope)
 	if not scope then
-		return nil, "No active Yazi tab."
+		return nil, "No active Yazi tab.", 0
 	end
 	if scope.has_selected then
 		if #scope.selected == 0 then
 			if scope.skipped_nonlocal > 0 then
-				return nil, "Selected files are non-local (VFS); NKSC sidecars require local files."
+				return nil, "Selected files are non-local (VFS); NKSC sidecars require local files.", scope.skipped_nonlocal
 			end
-			return nil, "No regular files in current selection."
+			return nil, "No regular files in current selection.", 0
 		end
-		return scope.selected, nil
+		return scope.selected, nil, scope.skipped_nonlocal or 0
 	end
 	if scope.hovered_path then
-		return { scope.hovered_path }, nil
+		return { scope.hovered_path }, nil, 0
 	end
 	if scope.hovered_nonlocal then
-		return nil, "Cannot write NKSC sidecar for non-local (VFS) file."
+		return nil, "Cannot write NKSC sidecar for non-local (VFS) file.", 1
 	end
-	return nil, "No local media file hovered."
+	return nil, "No local media file hovered.", 0
 end
 
 -- CLI entry for `plugin photography -- mark [--rating=-1..5] [--label=0..9]`.
 function M.run(args, cfg, get_scope)
-	local targets, terr = resolve_targets(get_scope())
+	local targets, target_err, skipped_nonlocal = resolve_targets(get_scope())
 	if not targets then
-		ya.notify { title = "Photography NKSC", content = terr, level = "warn", timeout = 4 }
+		ya.notify { title = "Photography NKSC", content = target_err, level = "warn", timeout = 4 }
 		return
 	end
 
-	local changes, cerr = parse_mark_args(args or {}, cfg)
-	if cerr then
-		ya.notify { title = "Photography NKSC", content = cerr, level = "error", timeout = 4 }
+	local changes, arg_err = parse_mark_args(args or {}, cfg)
+	if arg_err then
+		ya.notify { title = "Photography NKSC", content = arg_err, level = "error", timeout = 4 }
 		return
 	end
 	if not changes then
 		return
 	end
 
+	local media_sets = build_media_sets(cfg)
 	local updated, failed, first_err = 0, 0, nil
 	for _, path in ipairs(targets) do
-		local ok_mark, werr = M.write(path, changes, cfg)
+		local ok_mark, write_err = write_sidecar(path, changes, cfg, media_sets)
 		if ok_mark then
 			updated = updated + 1
 		else
 			failed = failed + 1
-			first_err = first_err or werr
+			first_err = first_err or write_err
 		end
 	end
 
@@ -814,16 +820,24 @@ function M.run(args, cfg, get_scope)
 			summary = "Label cleared"
 		end
 	end
+	local skipped_note = ""
+	if skipped_nonlocal > 0 then
+		skipped_note = string.format(" (%d non-local skipped)", skipped_nonlocal)
+	end
+
 	if failed == 0 then
+		local unit = updated == 1 and "file" or "files"
 		ya.notify {
 			title = "Photography NKSC",
-			content = string.format("%s (%d %s)", summary, updated, updated == 1 and "file" or "files"),
-			level = "info",
+			content = string.format("%s (%d %s)%s", summary, updated, unit, skipped_note),
+			level = skipped_nonlocal > 0 and "warn" or "info",
 			timeout = 3,
 		}
 	else
-		local msg = updated > 0 and string.format("Updated %d, failed %d: %s", updated, failed, tostring(first_err))
-			or tostring(first_err)
+		local msg = tostring(first_err)
+		if updated > 0 then
+			msg = string.format("Updated %d, failed %d%s: %s", updated, failed, skipped_note, msg)
+		end
 		ya.notify {
 			title = "Photography NKSC",
 			content = msg,
