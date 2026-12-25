@@ -638,7 +638,7 @@ function M.read(photo_path, cfg)
 		return nil
 	end
 	local raw = util.read_file(sidecar_path_for(photo_path, cfg), "rb")
-	if not raw then
+	if not raw or raw == "" then
 		return nil
 	end
 	local parsed = M.parse(raw, cfg)
@@ -666,10 +666,20 @@ local function write_sidecar(photo_path, changes, cfg, media_sets)
 
 	local sidecar_path = sidecar_path_for(photo_path, cfg)
 	local sidecar_dir = util.split_dir_name(sidecar_path)
-	local existing = util.read_file(sidecar_path, "rb")
+	local existing_cha = fs.cha(Url(sidecar_path))
 
 	local new_xml, build_err
-	if existing then
+	if existing_cha then
+		if existing_cha.is_dir then
+			return nil, "Cannot overwrite NKSC sidecar (path is a directory): " .. sidecar_path
+		end
+		local existing, read_err = util.read_file(sidecar_path, "rb")
+		if not existing then
+			return nil, "Refusing to overwrite unreadable NKSC sidecar: " .. tostring(read_err)
+		end
+		if existing == "" then
+			return nil, "Refusing to overwrite existing empty NKSC sidecar: " .. sidecar_path
+		end
 		new_xml, build_err = M.patch(existing, valid, cfg)
 	else
 		new_xml, build_err = M.create_document(valid, cfg)

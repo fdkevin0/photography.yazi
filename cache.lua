@@ -17,7 +17,7 @@ function M.file_cache_for(file) return file and ya.file_cache { file = file, ski
 
 local function read_meta(cache_url)
 	local raw = util.read_file(tostring(meta_url(cache_url)), "r")
-	if not raw then
+	if not raw or raw == "" then
 		return nil
 	end
 

@@ -1589,6 +1589,62 @@ test(
 			plugin:entry({ args = { "mark", rating = 1 } })
 			assert_eq(env.notifications[#env.notifications].level, "warn", "SFTP VFS file rejected")
 		end)
+
+		-- Writer-level data-loss guard: existing unreadable / read-error / empty .nksc inside writable NKSC_PARAM
+		-- must NEVER invoke fs.rename or overwrite original NX Studio bytes.
+		local original_bytes = "<nine:NineEdits>PRECIOUS_NX_STUDIO_EDITS</nine:NineEdits>"
+		local sc_path = "/shoot/NKSC_PARAM/DSC_0001.NEF.nksc"
+		with_yazi_env({
+			files = {
+				["/shoot/DSC_0001.NEF"] = "RAW_1",
+				[sc_path] = original_bytes,
+			},
+			dirs = { ["/shoot"] = true, ["/shoot/NKSC_PARAM"] = true },
+		}, function(_plugin, env)
+			local cfg = config.resolve()
+			local rename_calls = 0
+			local orig_rename = _G.fs.rename
+			_G.fs.rename = function(a, b)
+				rename_calls = rename_calls + 1
+				return orig_rename(a, b)
+			end
+			local mock_io_open = io.open
+
+			-- 1. Permission denied on existing sidecar while NKSC_PARAM is writable
+			io.open = function(path, mode)
+				if path == sc_path then
+					return nil, "Permission denied"
+				end
+				return mock_io_open(path, mode)
+			end
+			local ok1, err1 = nksc.write("/shoot/DSC_0001.NEF", { rating = 5 }, cfg)
+			assert_eq(ok1, nil, "permission denied refuses to overwrite")
+			assert_true(tostring(err1):find("Permission denied", 1, true) ~= nil, "surfaces open error")
+			assert_eq(rename_calls, 0, "fs.rename NOT called on permission denied")
+			assert_eq(env.files[sc_path], original_bytes, "original sidecar bytes untouched after EACCES")
+
+			-- 2. I/O read error after opening existing sidecar
+			io.open = function(path, mode)
+				if path == sc_path then
+					return { read = function() return nil, "Input/output error" end, close = function() end }
+				end
+				return mock_io_open(path, mode)
+			end
+			local ok2, err2 = nksc.write("/shoot/DSC_0001.NEF", { rating = 4 }, cfg)
+			assert_eq(ok2, nil, "read error refuses to overwrite")
+			assert_true(tostring(err2):find("Input/output error", 1, true) ~= nil, "surfaces read error")
+			assert_eq(rename_calls, 0, "fs.rename NOT called on read error")
+			assert_eq(env.files[sc_path], original_bytes, "original sidecar bytes untouched after EIO")
+
+			-- 3. Existing 0-byte empty sidecar inside writable NKSC_PARAM
+			io.open = mock_io_open
+			env.files[sc_path] = ""
+			local ok3, err3 = nksc.write("/shoot/DSC_0001.NEF", { rating = 3 }, cfg)
+			assert_eq(ok3, nil, "existing empty sidecar refuses to overwrite")
+			assert_true(tostring(err3):find("empty", 1, true) ~= nil, "explains empty sidecar refusal")
+			assert_eq(rename_calls, 0, "fs.rename NOT called on existing empty sidecar")
+			assert_eq(env.files[sc_path], "", "existing empty sidecar left untouched")
+		end)
 	end
 )
 

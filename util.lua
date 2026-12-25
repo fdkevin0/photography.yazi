@@ -57,17 +57,18 @@ function M.file_ext(path_or_url)
 end
 
 -- Yazi 26.9.1 exposes fs.write but not fs.read; read small local files via io.open.
+-- Returns `(content: string, nil)` on success (including `""` for empty files), or `(nil, err)` on open/read failure.
 function M.read_file(path, mode)
-	local f = io.open(path, mode or "r")
+	local f, open_err = io.open(path, mode or "r")
 	if not f then
-		return nil
+		return nil, open_err
 	end
-	local raw = f:read("*a")
+	local raw, read_err = f:read("*a")
 	f:close()
-	if not raw or raw == "" then
-		return nil
+	if raw == nil then
+		return nil, read_err or "read failed"
 	end
-	return raw
+	return raw, nil
 end
 
 function M.commit_temp(tmp, target)
