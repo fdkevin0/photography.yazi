@@ -124,24 +124,38 @@ end
 
 local function escape_lua_pat(s) return s:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1") end
 
--- Locate opening `<rdf:Description ...>` byte span (start, end, is_self_closing).
-local function find_rdf_description_open(xml)
-	local s, e = xml:find("<rdf:Description[%s>/]")
-	if not s then
-		return nil
+-- Locate all `<rdf:Description ...>` blocks with their open/close byte spans.
+local function find_rdf_descriptions(xml)
+	local descs, pos = {}, 1
+	while true do
+		local s, e = xml:find("<rdf:Description[%s>/]", pos)
+		if not s then
+			break
+		end
+		local close_pos = xml:sub(e, e) == ">" and e or xml:find(">", e, true)
+		if not close_pos then
+			break
+		end
+		local self_closing = xml:sub(close_pos - 1, close_pos) == "/>"
+		local close_start = nil
+		if not self_closing then
+			close_start = xml:find("</rdf:Description>", close_pos + 1, true)
+		end
+		descs[#descs + 1] = {
+			open_start = s,
+			open_end = close_pos,
+			self_closing = self_closing,
+			close_start = close_start,
+		}
+		pos = close_pos + 1
 	end
-	if xml:sub(e, e) == ">" then
-		return s, e, false
-	end
-	local close_pos = xml:find(">", e, true)
-	if not close_pos then
-		return nil
-	end
-	return s, close_pos, xml:sub(close_pos - 1, close_pos) == "/>"
+	return descs
 end
 
+local function has_rdf_description(xml) return #find_rdf_descriptions(xml) > 0 end
+
 -- Read a scalar RDF property from either child element (`<ns:Name>val</ns:Name>`)
--- or `<rdf:Description ... ns:Name="val">` attribute form.
+-- or any `<rdf:Description ... ns:Name="val">` attribute form.
 local function find_rdf_prop(xml, tag)
 	local ptag = escape_lua_pat(tag)
 	local val = xml:match("<" .. ptag .. ">([^<]*)</" .. ptag .. ">")
@@ -152,9 +166,8 @@ local function find_rdf_prop(xml, tag)
 	if xml:find("<" .. ptag .. "%s*/>") then
 		return ""
 	end
-	local ds, de = find_rdf_description_open(xml)
-	if ds then
-		local desc_tag = xml:sub(ds, de)
+	for _, desc in ipairs(find_rdf_descriptions(xml)) do
+		local desc_tag = xml:sub(desc.open_start, desc.open_end)
 		local attr = desc_tag:match("%s" .. ptag .. '="([^"]*)"') or desc_tag:match("%s" .. ptag .. "='([^']*)'")
 		if attr ~= nil then
 			return xml_unescape(attr)
@@ -163,17 +176,29 @@ local function find_rdf_prop(xml, tag)
 	return nil
 end
 
-local function ensure_xmlns(xml, prefix, uri)
-	if xml:find("xmlns:" .. prefix .. "=", 1, true) then
-		return xml
+local function ancestor_open_tag(xml, tag_name, before_pos)
+	local s, e = xml:find("<" .. tag_name .. "[%s>]", 1)
+	if not s or s >= before_pos then
+		return nil
 	end
-	local _, de, self_closing = find_rdf_description_open(xml)
-	if not de then
-		return xml
+	local close_pos = xml:sub(e, e) == ">" and e or xml:find(">", e, true)
+	if not close_pos or close_pos >= before_pos then
+		return nil
 	end
-	local insert_at = self_closing and (de - 1) or de
-	local decl = string.format('\n    xmlns:%s="%s"', prefix, uri)
-	return xml:sub(1, insert_at - 1) .. decl .. xml:sub(insert_at)
+	return xml:sub(s, close_pos)
+end
+
+local function xmlns_in_scope(xml, target, prefix)
+	local needle = "xmlns:" .. prefix .. "="
+	if xml:sub(target.open_start, target.open_end):find(needle, 1, true) then
+		return true
+	end
+	local rdf_tag = ancestor_open_tag(xml, "rdf:RDF", target.open_start)
+	if rdf_tag and rdf_tag:find(needle, 1, true) then
+		return true
+	end
+	local meta_tag = ancestor_open_tag(xml, "x:xmpmeta", target.open_start)
+	return meta_tag ~= nil and meta_tag:find(needle, 1, true) ~= nil
 end
 
 local function remove_line_span(xml, s, e)
@@ -194,14 +219,57 @@ local function remove_line_span(xml, s, e)
 	return xml:sub(1, line_start - 1) .. xml:sub(line_end + 1)
 end
 
-local function append_to_rdf_description(xml, fragment)
-	local close_desc = xml:find("</rdf:Description>", 1, true)
-	if close_desc then
-		return xml:sub(1, close_desc - 1) .. fragment .. xml:sub(close_desc)
+-- Insert `fragment` into a single `<rdf:Description>` while declaring any missing `ns_decls`
+-- on that exact same `<rdf:Description>` (preserving XML namespace-scope invariants).
+local function insert_into_rdf_description(xml, fragment, ns_decls)
+	local descs = find_rdf_descriptions(xml)
+	if #descs == 0 then
+		return xml
 	end
-	local ds, de, self_closing = find_rdf_description_open(xml)
-	if ds and self_closing then
-		return xml:sub(1, de - 2) .. ">\n" .. fragment .. "  </rdf:Description>" .. xml:sub(de + 1)
+
+	local target
+	local primary_prefix = ns_decls and ns_decls[1] and ns_decls[1].prefix
+	if primary_prefix then
+		local needle = "xmlns:" .. primary_prefix .. "="
+		for _, desc in ipairs(descs) do
+			if xml:sub(desc.open_start, desc.open_end):find(needle, 1, true) then
+				target = desc
+				break
+			end
+		end
+	end
+	if not target then
+		for _, desc in ipairs(descs) do
+			if not desc.self_closing and desc.close_start then
+				target = desc
+				break
+			end
+		end
+	end
+	target = target or descs[1]
+
+	local missing = {}
+	for _, ns in ipairs(ns_decls or {}) do
+		if not xmlns_in_scope(xml, target, ns.prefix) then
+			missing[#missing + 1] = string.format('\n    xmlns:%s="%s"', ns.prefix, ns.uri)
+		end
+	end
+	local decl_str = table.concat(missing)
+
+	if target.self_closing then
+		return xml:sub(1, target.open_end - 2)
+			.. decl_str
+			.. ">\n"
+			.. fragment
+			.. "  </rdf:Description>"
+			.. xml:sub(target.open_end + 1)
+	end
+	if target.close_start then
+		return xml:sub(1, target.open_end - 1)
+			.. decl_str
+			.. xml:sub(target.open_end, target.close_start - 1)
+			.. fragment
+			.. xml:sub(target.close_start)
 	end
 	return xml
 end
@@ -236,10 +304,9 @@ local function set_rdf_prop(xml, prefix, local_name, ns_uri, value)
 		return xml:sub(1, sc_s - 1) .. "<" .. tag .. ">" .. escaped .. "</" .. tag .. ">" .. xml:sub(sc_e + 1)
 	end
 
-	-- 3. Attribute form on `<rdf:Description ...>`
-	local ds, de = find_rdf_description_open(xml)
-	if ds then
-		local desc_tag = xml:sub(ds, de)
+	-- 3. Attribute form on any `<rdf:Description ...>`
+	for _, desc in ipairs(find_rdf_descriptions(xml)) do
+		local desc_tag = xml:sub(desc.open_start, desc.open_end)
 		local as, ae, lead = desc_tag:find("(%s+)" .. ptag .. '="[^"]*"')
 		local q = '"'
 		if not as then
@@ -247,7 +314,7 @@ local function set_rdf_prop(xml, prefix, local_name, ns_uri, value)
 			q = "'"
 		end
 		if as then
-			local abs_s, abs_e = ds + as - 1, ds + ae - 1
+			local abs_s, abs_e = desc.open_start + as - 1, desc.open_start + ae - 1
 			if escaped == nil then
 				return xml:sub(1, abs_s - 1) .. xml:sub(abs_e + 1)
 			end
@@ -259,8 +326,11 @@ local function set_rdf_prop(xml, prefix, local_name, ns_uri, value)
 	if escaped == nil then
 		return xml
 	end
-	xml = ensure_xmlns(xml, prefix, ns_uri)
-	return append_to_rdf_description(xml, "   <" .. tag .. ">" .. escaped .. "</" .. tag .. ">\n")
+	return insert_into_rdf_description(
+		xml,
+		"   <" .. tag .. ">" .. escaped .. "</" .. tag .. ">\n",
+		{ { prefix = prefix, uri = ns_uri } }
+	)
 end
 
 -- Locate `<rdf:value>` byte span inside `<ast:XMLPackets>...</ast:XMLPackets>`.
@@ -384,7 +454,7 @@ end
 
 -- Parse NKSC XML into `{ rating = -1..5 | nil, label = 0..9 | nil, label_name = string | nil }`.
 function M.parse(xml, cfg)
-	if type(xml) ~= "string" or not find_rdf_description_open(xml) then
+	if type(xml) ~= "string" or not has_rdf_description(xml) then
 		return nil, "Invalid NKSC XML: missing rdf:Description"
 	end
 
@@ -501,7 +571,7 @@ local function patch_xmlpackets(xml, valid, cfg)
 	local vs, ve = find_xmlpackets_value_span(xml)
 	if vs then
 		local decoded, decode_err = M.base64_decode(xml:sub(vs, ve))
-		if not decoded or not find_rdf_description_open(decoded) then
+		if not decoded or not has_rdf_description(decoded) then
 			return nil, "Corrupt ast:XMLPackets payload: " .. tostring(decode_err or "missing rdf:Description")
 		end
 		if valid.rating ~= nil then
@@ -533,8 +603,10 @@ local function patch_xmlpackets(xml, valid, cfg)
 		existing_label = parse_int_in_range(find_rdf_prop(xml, "nine:Label"), 0, 9) or 0
 	end
 	local eff_label_name = existing_label > 0 and label_name_for(existing_label, cfg) or nil
-	local out = ensure_xmlns(ensure_xmlns(xml, "ast", NS.ast), "astype", NS.astype)
-	return append_to_rdf_description(out, build_xmlpackets_block(existing_rating, eff_label_name) .. "\n")
+	return insert_into_rdf_description(xml, build_xmlpackets_block(existing_rating, eff_label_name) .. "\n", {
+		{ prefix = "ast", uri = NS.ast },
+		{ prefix = "astype", uri = NS.astype },
+	})
 end
 
 -- Surgically patch rating and/or label inside an existing .nksc XML without disturbing edits.
@@ -543,7 +615,7 @@ function M.patch(xml, changes, cfg)
 	if not valid then
 		return nil, valid_err
 	end
-	if type(xml) ~= "string" or not find_rdf_description_open(xml) then
+	if type(xml) ~= "string" or not has_rdf_description(xml) then
 		return nil, "Invalid NKSC XML: missing rdf:Description"
 	end
 
@@ -652,9 +724,17 @@ local function write_sidecar(photo_path, changes, cfg, media_sets)
 	if type(photo_path) ~= "string" or photo_path == "" then
 		return nil, "Cannot write NKSC sidecar: missing local file path"
 	end
+	local _, filename = util.split_dir_name(photo_path)
+	local src_cha = fs.cha(Url(photo_path))
+	if not src_cha then
+		return nil, "Source media file not found: " .. filename
+	end
+	if src_cha.is_dir then
+		return nil, "Cannot write NKSC sidecar for directory: " .. filename
+	end
 	local kind = media_kind(photo_path, media_sets)
 	if not kind then
-		return nil, "Unsupported file type for NKSC sidecar: " .. select(2, util.split_dir_name(photo_path))
+		return nil, "Unsupported file type for NKSC sidecar: " .. filename
 	end
 	local valid, valid_err = validate_changes(changes)
 	if not valid then

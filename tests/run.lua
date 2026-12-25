@@ -1420,6 +1420,51 @@ test(
 		assert_eq(ap2.label, 1, "attribute label updated")
 		assert_eq(ap2.label_name, "Keep & Edit", "XML-escaped custom label round-trips")
 
+		-- Multi-<rdf:Description> XMP: reads/updates attribute on 2nd Description without duplicating,
+		-- and binds newly declared xmlns:xmp to the exact target Description (never a self-closing sibling).
+		local multi_inner = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			.. '<rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/"/>'
+			.. '<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/>'
+			.. "</rdf:RDF></x:xmpmeta>"
+		local multi_doc = '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" '
+			.. 'xmlns:ast="http://ns.nikon.com/asteroid/1.0/" xmlns:nine="http://ns.nikon.com/nine/1.0/" nine:Rating="0">'
+			.. '<ast:XMLPackets rdf:parseType="Resource"><rdf:value>'
+			.. nksc.base64_encode(multi_inner)
+			.. "</rdf:value></ast:XMLPackets></rdf:Description></rdf:RDF>"
+		assert_eq(nksc.parse(multi_doc, cfg).rating, 4, "reads xmp:Rating attribute on 2nd rdf:Description")
+		local multi_patched = nksc.patch(multi_doc, { rating = 5 }, cfg)
+		local multi_dec = nksc.base64_decode(multi_patched:match("<rdf:value>(.-)</rdf:value>"))
+		assert_true(multi_dec:find('xmp:Rating="5"', 1, true) ~= nil, "updates 2nd rdf:Description attribute in-place")
+		assert_eq(multi_dec:find('xmp:Rating="4"', 1, true), nil, "no stale xmp:Rating left behind")
+		assert_eq(select(2, multi_dec:gsub("xmp:Rating", "")), 1, "exactly one xmp:Rating in XMP packet")
+
+		local split_inner = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+			.. '<rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/"/>'
+			.. '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>T</dc:title></rdf:Description>'
+			.. "</rdf:RDF></x:xmpmeta>"
+		local split_doc = '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" '
+			.. 'xmlns:ast="http://ns.nikon.com/asteroid/1.0/" xmlns:nine="http://ns.nikon.com/nine/1.0/">'
+			.. '<ast:XMLPackets rdf:parseType="Resource"><rdf:value>'
+			.. nksc.base64_encode(split_inner)
+			.. "</rdf:value></ast:XMLPackets></rdf:Description></rdf:RDF>"
+		local split_patched = nksc.patch(split_doc, { rating = 3, label = 2 }, cfg)
+		local split_dec = nksc.base64_decode(split_patched:match("<rdf:value>(.-)</rdf:value>"))
+		local first_desc = split_dec:match("<rdf:Description[^>]-/>")
+		local second_desc = split_dec:match("<rdf:Description[^>]->.-</rdf:Description>")
+		assert_eq(first_desc:find("xmlns:xmp", 1, true), nil, "xmlns:xmp NOT misplaced onto self-closing 1st sibling")
+		assert_true(
+			second_desc:find('xmlns:xmp="http://ns.adobe.com/xap/1.0/"', 1, true) ~= nil,
+			"xmlns:xmp on target 2nd Description"
+		)
+		assert_true(
+			second_desc:find("<xmp:Rating>3</xmp:Rating>", 1, true) ~= nil,
+			"xmp:Rating inside target 2nd Description"
+		)
+		assert_true(
+			second_desc:find("<xmp:Label>Orange</xmp:Label>", 1, true) ~= nil,
+			"xmp:Label inside target 2nd Description"
+		)
+
 		-- Sidecar without ast:XMLPackets injects packet while preserving edits
 		local minimal_nine = '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
 			.. '<rdf:Description rdf:about="" xmlns:nine="http://ns.nikon.com/nine/1.0/">'
@@ -1644,6 +1689,16 @@ test(
 			assert_true(tostring(err3):find("empty", 1, true) ~= nil, "explains empty sidecar refusal")
 			assert_eq(rename_calls, 0, "fs.rename NOT called on existing empty sidecar")
 			assert_eq(env.files[sc_path], "", "existing empty sidecar left untouched")
+
+			-- 4. Directory with photo-like name (album.jpg/) and missing source file rejected at single write boundary
+			env.dirs["/shoot/album.jpg"] = true
+			local ok4, err4 = nksc.write("/shoot/album.jpg", { rating = 5 }, cfg)
+			assert_eq(ok4, nil, "directory named album.jpg rejected")
+			assert_true(tostring(err4):find("directory", 1, true) ~= nil, "explains directory rejection")
+			assert_eq(env.files["/shoot/NKSC_PARAM/album.jpg.nksc"], nil, "no sidecar created for directory")
+			local ok5 = nksc.write("/shoot/missing.nef", { rating = 5 }, cfg)
+			assert_eq(ok5, nil, "missing source media file rejected")
+			assert_eq(rename_calls, 0, "fs.rename never called for directory or missing source")
 		end)
 	end
 )
