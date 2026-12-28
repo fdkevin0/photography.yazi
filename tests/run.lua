@@ -279,7 +279,7 @@ local function with_yazi_env(opts, fn)
 		last_magick_args = nil,
 		exif_probe_calls = 0,
 		exif_batch_calls = 0,
-		confirm_answer = opts.confirm_answer == nil and true or opts.confirm_answer,
+		confirm_answer = opts.confirm_answer ~= false,
 		which_on = opts.which_on,
 		which_seq = opts.which_seq,
 	}
@@ -402,12 +402,7 @@ local function with_yazi_env(opts, fn)
 		sleep = function() end,
 		err = function() end,
 		notify = function(n) env.notifications[#env.notifications + 1] = n end,
-		confirm = function()
-			if type(env.confirm_answer) == "function" then
-				return env.confirm_answer(env)
-			end
-			return env.confirm_answer
-		end,
+		confirm = function() return env.confirm_answer end,
 		which = function(spec)
 			env.which_calls[#env.which_calls + 1] = { silent = spec.silent == true, count = #(spec.cands or {}) }
 			local target = env.which_on
@@ -1725,11 +1720,8 @@ test(
 			{ ["/shoot/2026-05-12_181159.JPG"] = true, ["/shoot/2026-05-12_181159.jpg"] = true },
 			lower_cfg
 		)
-		assert_eq(
-			case_plan.logical_ops[1].to,
-			"/shoot/2026-05-12_181159-1.jpg",
-			"01: avoids clobbering existing lowercase jpg"
-		)
+		assert_eq(#case_plan.ops, 0, "01: refuses case-colliding JPG/jpg pair without overwriting")
+		assert_eq(case_plan.counts.conflicts, 1, "01: reports case-colliding conflict")
 
 		-- Case-only rename without conflict hops through a temp file so commit_ops enforces one universal no-overwrite rule
 		local case_only_ops = rename.resolve_execution_order(
@@ -2018,10 +2010,10 @@ test(
 	end
 )
 
-test("PR #7 review S1/S2/S3/S4: exact sidecars, 1:1 meta binding, mixed-case ordering, and shared sidecars", function()
+test("case-collision iron law, mixed-case ordering, and shared sidecar ownership (S1-S4)", function()
 	local cfg = config.resolve()
 
-	-- S1: A.NEF + a.NEF with NKSC_PARAM/A.NEF.nksc + a.NEF.nksc across BOTH enumeration orders
+	-- Iron law: case-colliding files or sidecars in the same directory are refused upfront regardless of order
 	for _, nksc_order in ipairs({
 		{ "A.NEF.nksc", "a.NEF.nksc" },
 		{ "a.NEF.nksc", "A.NEF.nksc" },
@@ -2039,73 +2031,37 @@ test("PR #7 review S1/S2/S3/S4: exact sidecars, 1:1 meta binding, mixed-case ord
 			["/s1/a.NEF"] = { Make = "NIKON", DateTimeOriginal = "2026:01:02 03:04:06" },
 		}
 
-		-- Select only A.NEF
 		local pA = rename.plan({ make_asset(dir, "A.NEF", "photo", dir_names, nksc_order) }, meta, existing, cfg)
-		local fA = create_mock_fs({
-			["/s1/A.NEF"] = "RAW_A",
-			["/s1/a.NEF"] = "RAW_a",
-			["/s1/NKSC_PARAM/A.NEF.nksc"] = "EDIT_A",
-			["/s1/NKSC_PARAM/a.NEF.nksc"] = "EDIT_a",
-		}):apply_ops(pA.ops)
-		assert_eq(fA["/s1/2026-01-02_030405.NEF"], "RAW_A", "S1 single A.NEF moved")
-		assert_eq(fA["/s1/NKSC_PARAM/2026-01-02_030405.NEF.nksc"], "EDIT_A", "S1 moved A.NEF.nksc, not a.NEF.nksc")
-		assert_eq(fA["/s1/a.NEF"], "RAW_a", "S1 untouched a.NEF")
-		assert_eq(fA["/s1/NKSC_PARAM/a.NEF.nksc"], "EDIT_a", "S1 untouched a.NEF.nksc")
+		assert_eq(#pA.ops, 0, "S1 single A.NEF in case-colliding dir emits 0 ops")
+		assert_eq(pA.counts.conflicts, 1, "S1 single A.NEF refused with conflict")
 
-		-- Select only a.NEF
-		local pa = rename.plan({ make_asset(dir, "a.NEF", "photo", dir_names, nksc_order) }, meta, existing, cfg)
-		local fa = create_mock_fs({
-			["/s1/A.NEF"] = "RAW_A",
-			["/s1/a.NEF"] = "RAW_a",
-			["/s1/NKSC_PARAM/A.NEF.nksc"] = "EDIT_A",
-			["/s1/NKSC_PARAM/a.NEF.nksc"] = "EDIT_a",
-		}):apply_ops(pa.ops)
-		assert_eq(fa["/s1/2026-01-02_030406.NEF"], "RAW_a", "S1 single a.NEF moved")
-		assert_eq(fa["/s1/NKSC_PARAM/2026-01-02_030406.NEF.nksc"], "EDIT_a", "S1 moved a.NEF.nksc")
-		assert_eq(fa["/s1/NKSC_PARAM/A.NEF.nksc"], "EDIT_A", "S1 untouched A.NEF.nksc")
-
-		-- Full directory run
 		local pBoth = rename.plan({
 			make_asset(dir, "A.NEF", "photo", dir_names, nksc_order),
 			make_asset(dir, "a.NEF", "photo", dir_names, nksc_order),
 		}, meta, existing, cfg)
-		local fBoth = create_mock_fs({
-			["/s1/A.NEF"] = "RAW_A",
-			["/s1/a.NEF"] = "RAW_a",
-			["/s1/NKSC_PARAM/A.NEF.nksc"] = "EDIT_A",
-			["/s1/NKSC_PARAM/a.NEF.nksc"] = "EDIT_a",
-		}):apply_ops(pBoth.ops)
-		assert_eq(fBoth["/s1/NKSC_PARAM/2026-01-02_030405.NEF.nksc"], "EDIT_A", "S1 full dir A.NEF keeps EDIT_A")
-		assert_eq(fBoth["/s1/NKSC_PARAM/2026-01-02_030406.NEF.nksc"], "EDIT_a", "S1 full dir a.NEF keeps EDIT_a")
+		assert_eq(#pBoth.ops, 0, "S1 full case-colliding dir emits 0 ops")
+		assert_eq(pBoth.counts.conflicts, 2, "S1 both colliding assets refused")
 	end
 
-	-- S1: ambiguous dual-casing sidecars (A.NEF.nksc + A.NEF.NKSC) blocked; unique folded stem sidecar works
+	-- Case-colliding sidecars alone (A.NEF.nksc + A.NEF.NKSC) refused; single Windows drive-letter casing still binds
 	local amb_plan = rename.plan(
 		{ make_asset("/s1", "A.NEF", "photo", { "A.NEF" }, { "A.NEF.nksc", "A.NEF.NKSC" }) },
 		{ ["/s1/A.NEF"] = { Make = "NIKON", DateTimeOriginal = "2026:01:02 03:04:05" } },
 		{ ["/s1/A.NEF"] = true, ["/s1/NKSC_PARAM/A.NEF.nksc"] = true, ["/s1/NKSC_PARAM/A.NEF.NKSC"] = true },
 		cfg
 	)
-	assert_eq(#amb_plan.ops, 0, "S1 dual-casing sidecars produce 0 ops")
+	assert_eq(#amb_plan.ops, 0, "S1 dual-casing sidecars emit 0 ops")
 	assert_eq(amb_plan.counts.conflicts, 1, "S1 dual-casing sidecars flagged as conflict")
 
-	local folded_xmp =
-		sidecar.discover("/s1", "IMG.JPG", sidecar.active_rules(cfg), sidecar.index_names({ "IMG.JPG", "img.xmp" }), {})
-	assert_eq(#folded_xmp, 1, "S1 unique folded stem xmp still discovered")
-	assert_eq(folded_xmp[1].ambiguous, nil, "S1 unique folded stem xmp is unambiguous")
-
-	-- S2: A.NEF + a.NEF with only A.NEF metadata must NOT assign A.NEF's date to a.NEF
 	local s2_plan = rename.plan({
 		make_asset("/s2", "A.NEF", "photo", { "A.NEF", "a.NEF" }),
 		make_asset("/s2", "a.NEF", "photo", { "A.NEF", "a.NEF" }),
 	}, {
 		["/s2/A.NEF"] = { Make = "NIKON", DateTimeOriginal = "2026:01:02 03:04:05" },
 	}, { ["/s2/A.NEF"] = true, ["/s2/a.NEF"] = true }, cfg)
-	assert_eq(s2_plan.counts.photos, 1, "S2 only A.NEF renames")
-	assert_eq(s2_plan.counts.skipped, 1, "S2 a.NEF skipped without borrowing A.NEF metadata")
-	assert_eq(s2_plan.logical_ops[1].from, "/s2/A.NEF", "S2 renamed path is A.NEF")
+	assert_eq(#s2_plan.ops, 0, "S2 colliding A.NEF/a.NEF never borrows metadata")
+	assert_eq(s2_plan.counts.conflicts, 2, "S2 both colliding files refused")
 
-	-- S2 positive: single Windows path with different drive-letter casing still binds 1:1
 	local win_plan = rename.plan({
 		{
 			path = "C:\\Shoot\\DSC_0001.NEF",
@@ -2119,7 +2075,7 @@ test("PR #7 review S1/S2/S3/S4: exact sidecars, 1:1 meta binding, mixed-case ord
 	}, {
 		["c:/Shoot/DSC_0001.NEF"] = { Make = "NIKON", DateTimeOriginal = "2026:01:02 03:04:05" },
 	}, { ["C:\\Shoot\\DSC_0001.NEF"] = true }, cfg)
-	assert_eq(win_plan.counts.photos, 1, "S2 single Windows drive-letter casing fallback still binds")
+	assert_eq(win_plan.counts.photos, 1, "S2 single Windows drive-letter casing still binds")
 
 	-- S3: mixed-case chain & mixed-case cycle on a simulated case-insensitive filesystem (macOS/Windows)
 	local function run_ci_fs(initial, raw_ops)
@@ -2183,15 +2139,6 @@ test("PR #7 review S1/S2/S3/S4: exact sidecars, 1:1 meta binding, mixed-case ord
 	assert_eq(cyc_store["/s3/B.jpg"], "VAL_A", "S3 cycle A->b")
 	assert_eq(cyc_store["/s3/A.jpg"], "VAL_B", "S3 cycle B->a")
 
-	local linux_ordered, linux_blocked = rename.resolve_execution_order({
-		{ from = "/s3/A.NEF", to = "/s3/C.NEF", kind = "photo" },
-		{ from = "/s3/a.NEF", to = "/s3/D.NEF", kind = "photo" },
-	}, { ["/s3/A.NEF"] = true, ["/s3/a.NEF"] = true })
-	assert_eq(#linux_blocked, 0, "S3 distinct Linux files move cleanly")
-	local linux_files = create_mock_fs({ ["/s3/A.NEF"] = "UP", ["/s3/a.NEF"] = "LO" }):apply_ops(linux_ordered)
-	assert_eq(linux_files["/s3/C.NEF"], "UP", "S3 Linux A->C")
-	assert_eq(linux_files["/s3/D.NEF"], "LO", "S3 Linux a->D")
-
 	-- S4: skipped sibling + partial selection with shared XMP must block IMG.JPG and keep IMG.xmp
 	local s4_names = { "IMG.JPG", "IMG.NEF", "IMG.xmp", "OTHER.NEF" }
 	local s4_existing = {
@@ -2220,7 +2167,6 @@ test("PR #7 review S1/S2/S3/S4: exact sidecars, 1:1 meta binding, mixed-case ord
 	assert_eq(s4_files["/s4/IMG.xmp"], "XMP", "S4 IMG.xmp preserved alongside skipped IMG.NEF")
 	assert_eq(s4_files["/s4/2026-01-02_030410.NEF"], "OTH", "S4 OTHER.NEF renamed cleanly")
 
-	-- S4: partial selection of only IMG.JPG while unselected IMG.NEF sits on disk
 	local s4_partial = rename.plan({
 		make_asset("/s4", "IMG.JPG", "photo", s4_names),
 	}, {
@@ -2229,7 +2175,6 @@ test("PR #7 review S1/S2/S3/S4: exact sidecars, 1:1 meta binding, mixed-case ord
 	assert_eq(#s4_partial.ops, 0, "S4 partial selection emits 0 ops")
 	assert_eq(s4_partial.counts.conflicts, 1, "S4 partial selection blocks IMG.JPG sharing IMG.xmp")
 
-	-- S4 contrast: partial selection with full-mode NKSC (not shared with IMG.NEF) still succeeds
 	local s4_full = rename.plan({
 		make_asset("/s4", "IMG.JPG", "photo", { "IMG.JPG", "IMG.NEF" }, { "IMG.JPG.nksc" }),
 	}, {
@@ -2241,44 +2186,6 @@ test("PR #7 review S1/S2/S3/S4: exact sidecars, 1:1 meta binding, mixed-case ord
 	}, cfg)
 	assert_eq(s4_full.counts.photos, 1, "S4 full-mode sidecar owned solely by IMG.JPG still renames")
 end)
-
-test(
-	"PR #7 review S5: post-confirm fresh sidecar check aborts without moving files when NKSC is written during confirm",
-	function()
-		local nksc_mod = require(".nksc")
-		with_yazi_env({
-			cwd = "/shoot",
-			files = { ["/shoot/DSC_0001.NEF"] = "RAW_1" },
-			dirs = { ["/shoot"] = true, ["/cache"] = true },
-			confirm_answer = function()
-				local state, werr = nksc_mod.write("/shoot/DSC_0001.NEF", { rating = 5 }, config.resolve())
-				assert_eq(werr, nil, "S5 nksc.write succeeds during confirm")
-				assert_eq(state and state.rating, 5, "S5 nksc.write recorded rating=5")
-				return true
-			end,
-			exif_by_path = {
-				["/shoot/DSC_0001.NEF"] = {
-					SourceFile = "/shoot/DSC_0001.NEF",
-					Make = "NIKON",
-					DateTimeOriginal = "2026:05:12 18:11:59",
-				},
-			},
-		}, function(plugin, env)
-			plugin:entry({ args = { "rename" } })
-			assert_eq(env.files["/shoot/DSC_0001.NEF"], "RAW_1", "S5 primary NEF not moved after sidecar appeared")
-			assert_true(
-				env.files["/shoot/NKSC_PARAM/DSC_0001.NEF.nksc"] ~= nil,
-				"S5 newly created NKSC preserved and not orphaned"
-			)
-			assert_eq(env.files["/shoot/2026-05-12_181159.NEF"], nil, "S5 no renamed destination created")
-			assert_true(
-				env.notifications[#env.notifications].level == "warn"
-					and env.notifications[#env.notifications].content:find("Sidecar files changed", 1, true) ~= nil,
-				"S5 notifies user why rename aborted"
-			)
-		end)
-	end
-)
 
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then

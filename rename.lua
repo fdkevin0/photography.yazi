@@ -181,50 +181,71 @@ local function compute_asset_target(asset, meta, cfg, folder_fmt)
 		nil
 end
 
--- Bind ExifTool records to requested assets: exact path matches first, then strictly 1:1 case-folded fallback.
-local function resolve_asset_meta(assets, meta_by_path)
-	local resolved, exact_rec = {}, {}
+local function index_meta_by_ci(meta_by_path)
+	local by_ci = {}
 	for k, v in pairs(meta_by_path or {}) do
-		exact_rec[util.clean_path(k)] = v
+		by_ci[util.norm_path(k)] = v
 	end
+	return by_ci
+end
 
-	local consumed_rec, exact_claimed_ci, unmatched_assets = {}, {}, {}
-	for _, asset in ipairs(assets) do
-		local ek = util.clean_path(asset.path)
-		local rec = exact_rec[ek]
-		if rec ~= nil then
-			resolved[ek] = rec
-			consumed_rec[ek] = true
-			exact_claimed_ci[util.norm_path(asset.path)] = true
+-- Build case-folded existence index and record any case-colliding duplicates (e.g. A.NEF + a.NEF in same dir).
+local function build_existing_index(assets, existing_set)
+	local existing_ci, first_exact, collisions = {}, {}, {}
+	local function record(p)
+		local ek, ck = util.clean_path(p), util.norm_path(p)
+		existing_ci[ck] = true
+		if first_exact[ck] and first_exact[ck] ~= ek then
+			collisions[ck] = true
 		else
-			unmatched_assets[#unmatched_assets + 1] = asset
+			first_exact[ck] = ek
 		end
 	end
+	for k, v in pairs(existing_set or {}) do
+		if v then
+			record(k)
+		end
+	end
+	for _, asset in ipairs(assets) do
+		record(asset.path)
+		for _, item in ipairs(asset.sidecars or {}) do
+			if not item.ambiguous then
+				record(item.from)
+			end
+		end
+	end
+	return existing_ci, collisions
+end
 
-	local assets_by_ci, recs_by_ci = {}, {}
-	for _, asset in ipairs(unmatched_assets) do
-		local ck = util.norm_path(asset.path)
-		assets_by_ci[ck] = assets_by_ci[ck] or {}
-		assets_by_ci[ck][#assets_by_ci[ck] + 1] = asset
-	end
-	for ek, rec in pairs(exact_rec) do
-		if not consumed_rec[ek] then
-			local ck = ek:lower()
-			recs_by_ci[ck] = recs_by_ci[ck] or {}
-			recs_by_ci[ck][#recs_by_ci[ck] + 1] = rec
+-- Iron law: refuse any asset touching case-colliding files or sidecars in the same directory.
+local function filter_case_collisions(assets, collisions)
+	local clean, conflicts = {}, {}
+	for _, asset in ipairs(assets) do
+		local reason
+		if collisions[util.norm_path(asset.path)] then
+			reason = "case-colliding files in directory"
+		else
+			for _, item in ipairs(asset.sidecars or {}) do
+				if item.ambiguous then
+					reason = item.reason or "ambiguous sidecar"
+					break
+				elseif collisions[util.norm_path(item.from)] then
+					reason = "case-colliding sidecars in directory"
+					break
+				end
+			end
+		end
+		if reason then
+			conflicts[#conflicts + 1] = { path = asset.path, reason = reason }
+		else
+			clean[#clean + 1] = asset
 		end
 	end
-	for ck, a_list in pairs(assets_by_ci) do
-		local r_list = recs_by_ci[ck]
-		if not exact_claimed_ci[ck] and #a_list == 1 and r_list and #r_list == 1 then
-			resolved[util.clean_path(a_list[1].path)] = r_list[1]
-		end
-	end
-	return resolved
+	return clean, conflicts
 end
 
 -- Stage 3a: Group same-shot RAW+JPG pairs by (dir, orig_stem, dt), preferring RAW's richer suffix.
-local function build_groups(assets, resolved_meta, cfg)
+local function build_groups(assets, meta_by_ci, cfg)
 	local rename_cfg = cfg.rename or {}
 	local pair_raw_jpg = rename_cfg.pair_raw_jpg ~= false
 	local lowercase_ext = rename_cfg.lowercase_ext == true
@@ -250,7 +271,7 @@ local function build_groups(assets, resolved_meta, cfg)
 		if format_err then
 			reason = format_err
 		else
-			target, reason = compute_asset_target(asset, resolved_meta[util.clean_path(asset.path)], cfg, folder_fmt)
+			target, reason = compute_asset_target(asset, meta_by_ci[util.norm_path(asset.path)], cfg, folder_fmt)
 		end
 
 		if not target then
@@ -263,8 +284,8 @@ local function build_groups(assets, resolved_meta, cfg)
 				target_ext = lowercase_ext and asset.ext:lower() or asset.ext,
 			}
 			local group_key = (pair_raw_jpg and asset.kind == "photo")
-					and (util.clean_path(asset.dir) .. "\0" .. asset.stem:lower() .. "\0" .. target.dt:lower())
-				or util.clean_path(asset.path)
+					and (dir_key(asset.dir) .. "\0" .. asset.stem:lower() .. "\0" .. target.dt:lower())
+				or util.norm_path(asset.path)
 
 			local group = group_by_key[group_key]
 			local lower_ext = asset.ext:lower()
@@ -300,16 +321,16 @@ local function build_media_ext_set(cfg)
 	return set
 end
 
--- Index unselected media files in `existing_exact` by (dir_key, lower_stem) for stem-sidecar sibling detection.
-local function index_unselected_media(assets, existing_exact, cfg)
+-- Index unselected media files in `existing_ci` by (dir_key, lower_stem) for stem-sidecar sibling detection.
+local function index_unselected_media(assets, existing_ci, cfg)
 	local media_exts = build_media_ext_set(cfg)
-	local asset_exact_set = {}
+	local asset_set = {}
 	for _, asset in ipairs(assets) do
-		asset_exact_set[util.clean_path(asset.path)] = true
+		asset_set[util.norm_path(asset.path)] = true
 	end
 	local by_stem = {}
-	for path in pairs(existing_exact or {}) do
-		if not asset_exact_set[path] then
+	for path in pairs(existing_ci or {}) do
+		if not asset_set[path] then
 			local p_dir, p_name = util.split_dir_name(path)
 			local p_stem, p_ext = util.split_ext(p_name)
 			if media_exts[p_ext:lower()] then
@@ -322,21 +343,18 @@ local function index_unselected_media(assets, existing_exact, cfg)
 	return by_stem
 end
 
--- Check sidecar ownership across ALL assets (including skipped siblings) AND unselected directory siblings (S1 & S4).
--- A shared sidecar may move only when every claiming media file belongs to the exact same non-skipped shot group.
-local function filter_ambiguous_sidecars(assets, groups, asset_to_group, existing_exact, cfg)
-	local unselected_by_stem = index_unselected_media(assets, existing_exact, cfg)
-
-	local ambiguous_reason = {}
-	local claims = {} -- sidecar_exact -> { groups = { [group]=true }, names = {}, external = boolean }
+-- Ensure shared sidecars (e.g. stem-based XMP) move only when every claiming media file is in the same shot group.
+local function filter_ambiguous_sidecars(assets, groups, asset_to_group, existing_ci, cfg)
+	local unselected_by_stem = index_unselected_media(assets, existing_ci, cfg)
+	local claims = {}
 	local function add_claim(sc_key, group, owner_name)
 		local c = claims[sc_key]
 		if not c then
-			c = { groups = {}, group_count = 0, names = {}, seen_names = {}, external = false }
+			c = { groups = {}, group_count = 0, names = {}, seen = {}, external = false }
 			claims[sc_key] = c
 		end
-		if not c.seen_names[owner_name] then
-			c.seen_names[owner_name] = true
+		if not c.seen[owner_name] then
+			c.seen[owner_name] = true
 			c.names[#c.names + 1] = owner_name
 		end
 		if group then
@@ -352,23 +370,18 @@ local function filter_ambiguous_sidecars(assets, groups, asset_to_group, existin
 	for _, asset in ipairs(assets) do
 		local group = asset_to_group[asset]
 		for _, item in ipairs(asset.sidecars or {}) do
-			if item.ambiguous then
-				if group then
-					ambiguous_reason[group] = ambiguous_reason[group] or item.reason or "ambiguous sidecar"
-				end
-			else
-				local sc_key = util.clean_path(item.from)
-				add_claim(sc_key, group, asset.name)
-				if item.mode == "stem" then
-					local sib_key = dir_key(asset.dir) .. "\0" .. asset.stem:lower()
-					for _, sib_name in ipairs(unselected_by_stem[sib_key] or {}) do
-						add_claim(sc_key, nil, sib_name)
-					end
+			local sc_key = util.norm_path(item.from)
+			add_claim(sc_key, group, asset.name)
+			if item.mode == "stem" then
+				local sib_key = dir_key(asset.dir) .. "\0" .. asset.stem:lower()
+				for _, sib_name in ipairs(unselected_by_stem[sib_key] or {}) do
+					add_claim(sc_key, nil, sib_name)
 				end
 			end
 		end
 	end
 
+	local ambiguous_reason = {}
 	for sc_path, c in pairs(claims) do
 		if c.group_count > 1 or (c.group_count >= 1 and c.external) then
 			table.sort(c.names)
@@ -394,37 +407,13 @@ local function filter_ambiguous_sidecars(assets, groups, asset_to_group, existin
 	return clean_groups, conflicts
 end
 
-local function mark_group_sources(group, exact_map, ci_map, val)
+local function mark_group_sources(group, target_map, val)
 	for _, entry in ipairs(group.entries) do
-		if exact_map then
-			exact_map[util.clean_path(entry.asset.path)] = val
-		end
-		if ci_map then
-			ci_map[util.norm_path(entry.asset.path)] = val
-		end
+		target_map[util.norm_path(entry.asset.path)] = val
 		for _, item in ipairs(entry.asset.sidecars or {}) do
-			if exact_map then
-				exact_map[util.clean_path(item.from)] = val
-			end
-			if ci_map then
-				ci_map[util.norm_path(item.from)] = val
-			end
+			target_map[util.norm_path(item.from)] = val
 		end
 	end
-end
-
-local function build_existing_index(existing_set)
-	local exact, by_ci = {}, {}
-	for k, v in pairs(existing_set or {}) do
-		if v then
-			local ek = util.clean_path(k)
-			local ck = util.norm_path(k)
-			exact[ek] = true
-			by_ci[ck] = by_ci[ck] or {}
-			by_ci[ck][ek] = true
-		end
-	end
-	return exact, by_ci
 end
 
 -- Return the group's already-valid stem if it matches `<base_stem>` or `<base_stem><sep><N>` (N >= 1).
@@ -445,7 +434,7 @@ end
 
 -- Stage 3b: Partition already-correctly-named groups (including valid burst `-N` suffixes) from pending groups.
 local function partition_unchanged(groups, sep)
-	local pending, reserved_ci, moving_exact = {}, {}, {}
+	local pending, reserved, moving = {}, {}, {}
 	local unchanged = 0
 
 	for _, group in ipairs(groups) do
@@ -472,64 +461,56 @@ local function partition_unchanged(groups, sep)
 		end
 
 		if all_same then
-			mark_group_sources(group, nil, reserved_ci, true)
+			mark_group_sources(group, reserved, true)
 			unchanged = unchanged + #group.entries
 		else
-			mark_group_sources(group, moving_exact, nil, true)
+			mark_group_sources(group, moving, true)
 			pending[#pending + 1] = group
 		end
 	end
 
-	return pending, reserved_ci, moving_exact, unchanged
+	return pending, reserved, moving, unchanged
 end
 
 -- Stage 3c: Find the lowest collision-free counter suffix for a shot group (primary + all sidecars).
 local function find_group_targets(group, group_id, state, sep)
-	local self_sources_exact = {}
-	mark_group_sources(group, self_sources_exact, nil, true)
+	local self_sources = {}
+	mark_group_sources(group, self_sources, true)
 
 	local function is_blocked(cand_path)
-		local cand_ci = util.norm_path(cand_path)
-		if state.reserved_ci[cand_ci] then
+		local ck = util.norm_path(cand_path)
+		if state.reserved[ck] then
 			return true
 		end
-		local owners = state.existing_by_ci[cand_ci]
-		if owners then
-			for owner_exact in pairs(owners) do
-				if not self_sources_exact[owner_exact] and not state.moving_exact[owner_exact] then
-					return true
-				end
-			end
-		end
-		return false
+		return state.existing[ck] == true and not self_sources[ck] and not state.moving[ck]
 	end
 
 	for counter = 0, MAX_COLLISIONS do
 		local cand_stem = counter == 0 and group.base_stem or (group.base_stem .. sep .. tostring(counter))
-		local ok, local_seen_ci, primary_targets, sidecar_ops, local_sidecar_from = true, {}, {}, {}, {}
+		local ok, local_seen, primary_targets, sidecar_ops, local_sidecar_from = true, {}, {}, {}, {}
 
 		for i, entry in ipairs(group.entries) do
 			local new_name = util.with_ext(cand_stem, entry.target_ext)
 			local new_path = util.join_path(group.target_dir, new_name)
 			local new_ci = util.norm_path(new_path)
-			if local_seen_ci[new_ci] or is_blocked(new_path) then
+			if local_seen[new_ci] or is_blocked(new_path) then
 				ok = false
 				break
 			end
-			local_seen_ci[new_ci] = true
+			local_seen[new_ci] = true
 			primary_targets[i] = { new_name = new_name, new_path = new_path }
 
 			for _, item in ipairs(entry.asset.sidecars or {}) do
-				local from_exact = util.clean_path(item.from)
-				if not state.seen_sidecars[from_exact] and not local_sidecar_from[from_exact] then
+				local from_ci = util.norm_path(item.from)
+				if not state.seen_sidecars[from_ci] and not local_sidecar_from[from_ci] then
 					local target_path = item.target(cand_stem, entry.target_ext, group.target_dir)
 					local target_ci = util.norm_path(target_path)
-					if local_seen_ci[target_ci] or is_blocked(target_path) then
+					if local_seen[target_ci] or is_blocked(target_path) then
 						ok = false
 						break
 					end
-					local_seen_ci[target_ci] = true
-					local_sidecar_from[from_exact] = true
+					local_seen[target_ci] = true
+					local_sidecar_from[from_ci] = true
 					sidecar_ops[#sidecar_ops + 1] = {
 						from = item.from,
 						to = target_path,
@@ -551,21 +532,15 @@ local function find_group_targets(group, group_id, state, sep)
 	return nil, nil
 end
 
-local function allocate_pending_groups(pending, base_reserved_ci, moving_exact, existing_by_ci, sep)
+local function allocate_pending_groups(pending, base_reserved, moving, existing_ci, sep)
 	while true do
-		local reserved_ci = {}
-		for k, v in pairs(base_reserved_ci) do
-			reserved_ci[k] = v
+		local reserved = {}
+		for k, v in pairs(base_reserved) do
+			reserved[k] = v
 		end
-		local state = {
-			reserved_ci = reserved_ci,
-			moving_exact = moving_exact,
-			existing_by_ci = existing_by_ci,
-			seen_sidecars = {},
-		}
-		local raw_ops, conflicts, dest_folders = {}, {}, {}
+		local state = { reserved = reserved, moving = moving, existing = existing_ci, seen_sidecars = {} }
+		local raw_ops, conflicts, dest_folders, planned_targets = {}, {}, {}, {}
 		local counts = { photos = 0, videos = 0, sidecars = 0, folders = 0, unchanged = 0, conflicts = 0 }
-		local planned_targets_ci = {}
 		local need_replan = false
 
 		for group_id, group in ipairs(pending) do
@@ -574,17 +549,17 @@ local function allocate_pending_groups(pending, base_reserved_ci, moving_exact, 
 				for _, entry in ipairs(group.entries) do
 					counts.conflicts = counts.conflicts + 1
 					conflicts[#conflicts + 1] = { path = entry.asset.path, reason = "unable to resolve collision" }
-					if planned_targets_ci[util.norm_path(entry.asset.path)] then
+					if planned_targets[util.norm_path(entry.asset.path)] then
 						need_replan = true
 					end
 					for _, item in ipairs(entry.asset.sidecars or {}) do
-						if planned_targets_ci[util.norm_path(item.from)] then
+						if planned_targets[util.norm_path(item.from)] then
 							need_replan = true
 						end
 					end
 				end
-				if moving_exact[util.clean_path(group.entries[1].asset.path)] then
-					mark_group_sources(group, moving_exact, nil, nil)
+				if moving[util.norm_path(group.entries[1].asset.path)] then
+					mark_group_sources(group, moving, nil)
 				else
 					need_replan = false
 				end
@@ -596,8 +571,8 @@ local function allocate_pending_groups(pending, base_reserved_ci, moving_exact, 
 				for i, entry in ipairs(group.entries) do
 					local target = primary_targets[i]
 					local target_ci = util.norm_path(target.new_path)
-					reserved_ci[target_ci] = true
-					planned_targets_ci[target_ci] = true
+					reserved[target_ci] = true
+					planned_targets[target_ci] = true
 					if util.clean_path(entry.asset.path) ~= util.clean_path(target.new_path) then
 						if moved_dir then
 							local folder_key = dir_key(group.target_dir)
@@ -625,10 +600,10 @@ local function allocate_pending_groups(pending, base_reserved_ci, moving_exact, 
 				end
 
 				for _, sidecar_op in ipairs(sidecar_ops) do
-					state.seen_sidecars[util.clean_path(sidecar_op.from)] = true
+					state.seen_sidecars[util.norm_path(sidecar_op.from)] = true
 					local target_ci = util.norm_path(sidecar_op.to)
-					reserved_ci[target_ci] = true
-					planned_targets_ci[target_ci] = true
+					reserved[target_ci] = true
+					planned_targets[target_ci] = true
 					if util.clean_path(sidecar_op.from) ~= util.clean_path(sidecar_op.to) then
 						sidecar_op.old_name = display_rel(group.dir, sidecar_op.from)
 						sidecar_op.new_name = display_rel(group.dir, sidecar_op.to)
@@ -648,28 +623,25 @@ end
 -- Pure deterministic rename planner.
 function M.plan(assets, meta_by_path, existing_set, cfg)
 	local sep = (cfg.rename and cfg.rename.collision_sep) or RENAME_DEFAULTS.collision_sep
-	local resolved_meta = resolve_asset_meta(assets, meta_by_path)
-	local existing_exact, existing_by_ci = build_existing_index(existing_set)
+	local existing_ci, case_collisions = build_existing_index(assets, existing_set)
+	local safe_assets, collision_conflicts = filter_case_collisions(assets, case_collisions)
 
-	local raw_groups, skipped, asset_to_group = build_groups(assets, resolved_meta, cfg)
-	local groups, ambiguous_conflicts = filter_ambiguous_sidecars(assets, raw_groups, asset_to_group, existing_exact, cfg)
-	local pending, reserved_ci, moving_exact, unchanged = partition_unchanged(groups, sep)
-	local raw_ops, counts, plan_conflicts =
-		allocate_pending_groups(pending, reserved_ci, moving_exact, existing_by_ci, sep)
+	local raw_groups, skipped, asset_to_group = build_groups(safe_assets, index_meta_by_ci(meta_by_path), cfg)
+	local groups, ambiguous_conflicts =
+		filter_ambiguous_sidecars(safe_assets, raw_groups, asset_to_group, existing_ci, cfg)
+	local pending, reserved, moving, unchanged = partition_unchanged(groups, sep)
+	local raw_ops, counts, plan_conflicts = allocate_pending_groups(pending, reserved, moving, existing_ci, sep)
 
 	local conflicts = {}
-	for _, c in ipairs(ambiguous_conflicts) do
-		conflicts[#conflicts + 1] = c
-	end
-	for _, c in ipairs(plan_conflicts) do
-		conflicts[#conflicts + 1] = c
+	for _, list in ipairs({ collision_conflicts, ambiguous_conflicts, plan_conflicts }) do
+		for _, c in ipairs(list) do
+			conflicts[#conflicts + 1] = c
+		end
 	end
 
-	local ordered, blocked = M.resolve_execution_order(raw_ops, existing_exact)
-	if #blocked > 0 then
-		for _, op in ipairs(blocked) do
-			conflicts[#conflicts + 1] = { path = op.from, reason = "destination blocked by non-moving file" }
-		end
+	local ordered, blocked = M.resolve_execution_order(raw_ops, existing_ci)
+	for _, op in ipairs(blocked) do
+		conflicts[#conflicts + 1] = { path = op.from, reason = "destination blocked by non-moving file" }
 	end
 
 	counts.unchanged = counts.unchanged + unchanged
@@ -685,81 +657,39 @@ function M.plan(assets, meta_by_path, existing_set, cfg)
 	}
 end
 
--- Find an operation participating in a true cycle within `pending` using case-folded destination dependencies.
+-- Find an operation participating in a true cycle within `pending` (ignores ops blocked by non-moving files).
 local function find_cycle_op(pending)
-	local by_from_ci = {}
+	local by_from = {}
 	for _, op in ipairs(pending) do
-		local fk = util.norm_path(op.from)
-		by_from_ci[fk] = by_from_ci[fk] or {}
-		by_from_ci[fk][#by_from_ci[fk] + 1] = op
+		by_from[util.norm_path(op.from)] = op
 	end
 	local state = {} -- 1 = visiting, 2 = visited
-	local function dfs(op)
-		state[op] = 1
-		for _, dep in ipairs(by_from_ci[util.norm_path(op.to)] or {}) do
-			if dep ~= op then
-				if state[dep] == 1 then
-					return dep
-				end
-				if not state[dep] then
-					local hit = dfs(dep)
-					if hit then
-						return hit
-					end
-				end
+	for _, start in ipairs(pending) do
+		if not state[start] then
+			local cur, path = start, {}
+			while cur and not state[cur] do
+				state[cur] = 1
+				path[#path + 1] = cur
+				cur = by_from[util.norm_path(cur.to)]
 			end
-		end
-		state[op] = 2
-		return nil
-	end
-	for _, op in ipairs(pending) do
-		if not state[op] then
-			local hit = dfs(op)
-			if hit then
-				return hit
+			if cur and state[cur] == 1 then
+				return cur
+			end
+			for _, node in ipairs(path) do
+				state[node] = 2
 			end
 		end
 	end
 	return nil
 end
 
--- Order operations preserving exact file identities while respecting case-folded occupancy dependencies
--- so mixed-case chains and cycles work safely on both case-sensitive and case-insensitive volumes.
+-- Order operations to resolve dependency chains and cycles via temporary hops without ever overwriting targets.
 -- Returns `(ordered_ops, blocked_ops)`.
 function M.resolve_execution_order(raw_ops, existing_set)
-	local pending = {}
-	local occupied_by_ci = {}
-	local function occupy(path)
-		local ck, ek = util.norm_path(path), util.clean_path(path)
-		occupied_by_ci[ck] = occupied_by_ci[ck] or {}
-		occupied_by_ci[ck][ek] = true
-	end
-	local function vacate(path)
-		local ck, ek = util.norm_path(path), util.clean_path(path)
-		local set = occupied_by_ci[ck]
-		if set then
-			set[ek] = nil
-			if next(set) == nil then
-				occupied_by_ci[ck] = nil
-			end
-		end
-	end
-	local function has_other_occupant(ci_path, self_exact)
-		local set = occupied_by_ci[ci_path]
-		if not set then
-			return false
-		end
-		for ek in pairs(set) do
-			if ek ~= self_exact then
-				return true
-			end
-		end
-		return false
-	end
-
+	local pending, occupied = {}, {}
 	for k, v in pairs(existing_set or {}) do
 		if v then
-			occupy(k)
+			occupied[util.norm_path(k)] = true
 		end
 	end
 	for i, op in ipairs(raw_ops) do
@@ -771,7 +701,7 @@ function M.resolve_execution_order(raw_ops, existing_set)
 			old_name = op.old_name,
 			new_name = op.new_name,
 		}
-		occupy(op.from)
+		occupied[util.norm_path(op.from)] = true
 	end
 
 	local ordered, tmp_seq = {}, 0
@@ -780,7 +710,7 @@ function M.resolve_execution_order(raw_ops, existing_set)
 		repeat
 			tmp_seq = tmp_seq + 1
 			tmp_path = base_from .. ".photography_tmp_" .. tostring(tmp_seq)
-		until not occupied_by_ci[util.norm_path(tmp_path)]
+		until not occupied[util.norm_path(tmp_path)]
 		return tmp_path
 	end
 
@@ -791,31 +721,30 @@ function M.resolve_execution_order(raw_ops, existing_set)
 		local progressed, i = false, 1
 		while i <= #pending do
 			local op = pending[i]
-			local from_exact = util.clean_path(op.from)
-			local to_exact = util.clean_path(op.to)
-			local to_ci = util.norm_path(op.to)
+			local from_exact, to_exact = util.clean_path(op.from), util.clean_path(op.to)
+			local from_ci, to_ci = util.norm_path(op.from), util.norm_path(op.to)
 			if from_exact == to_exact then
 				table.remove(pending, i)
 				progressed = true
-			elseif not has_other_occupant(to_ci, from_exact) then
+			elseif from_ci == to_ci then
 				-- Route case-only self-renames through a temp hop so commit_ops enforces one universal no-overwrite rule.
-				if util.norm_path(op.from) == to_ci then
-					local tmp_path = next_temp_path(op.from)
-					ordered[#ordered + 1] =
-						{ from = op.from, to = tmp_path, kind = op.kind, group_id = op.group_id, is_temp = true }
-					ordered[#ordered + 1] = {
-						from = tmp_path,
-						to = op.to,
-						kind = op.kind,
-						group_id = op.group_id,
-						old_name = op.old_name,
-						new_name = op.new_name,
-					}
-				else
-					ordered[#ordered + 1] = op
-				end
-				vacate(op.from)
-				occupy(op.to)
+				local tmp_path = next_temp_path(op.from)
+				ordered[#ordered + 1] =
+					{ from = op.from, to = tmp_path, kind = op.kind, group_id = op.group_id, is_temp = true }
+				ordered[#ordered + 1] = {
+					from = tmp_path,
+					to = op.to,
+					kind = op.kind,
+					group_id = op.group_id,
+					old_name = op.old_name,
+					new_name = op.new_name,
+				}
+				table.remove(pending, i)
+				progressed = true
+			elseif not occupied[to_ci] then
+				ordered[#ordered + 1] = op
+				occupied[from_ci] = nil
+				occupied[to_ci] = true
 				table.remove(pending, i)
 				progressed = true
 			else
@@ -836,8 +765,8 @@ function M.resolve_execution_order(raw_ops, existing_set)
 				group_id = cycle_op.group_id,
 				is_temp = true,
 			}
-			vacate(cycle_op.from)
-			occupy(tmp_path)
+			occupied[util.norm_path(cycle_op.from)] = nil
+			occupied[util.norm_path(tmp_path)] = true
 			cycle_op.from = tmp_path
 		end
 	end
@@ -1202,49 +1131,17 @@ local function effective_cfg(cfg, flags)
 end
 
 -- Stage 2.5: Pre-scan existing destination date folders (and their sidecar subdirs) to prevent collisions.
-local function prescan_target_dirs(assets, resolved_meta, index_dir, folder_fmt)
+local function prescan_target_dirs(assets, meta_by_ci, index_dir, folder_fmt)
 	if not folder_fmt then
 		return true, nil
 	end
 	for _, asset in ipairs(assets) do
-		local ts = parse_asset_timestamp(asset, resolved_meta[util.clean_path(asset.path)])
+		local ts = parse_asset_timestamp(asset, meta_by_ci[util.norm_path(asset.path)])
 		if ts then
 			local _, idx_err = index_dir(resolve_target_dir(asset.dir, format_timestamp(ts, folder_fmt)))
 			if idx_err then
 				return false, idx_err
 			end
-		end
-	end
-	return true, nil
-end
-
-local function sidecar_signature(sidecars)
-	local entries = {}
-	for i, item in ipairs(sidecars or {}) do
-		entries[i] = util.clean_path(item.from) .. (item.ambiguous and ("\1" .. tostring(item.reason or "")) or "")
-	end
-	table.sort(entries)
-	return table.concat(entries, "\0")
-end
-
--- Stage 4.5 (S5): Re-enumerate source dirs fresh after confirmation so newly created sidecars are never orphaned.
-local function verify_sidecars_unchanged(assets, cfg)
-	local rules = sidecar.active_rules(cfg)
-	local fresh_cache = {}
-	for _, asset in ipairs(assets) do
-		local key = dir_key(asset.dir)
-		local idx = fresh_cache[key]
-		if not idx then
-			local built, idx_err = sidecar.build_dir_index(asset.dir, rules, list_dir_entries)
-			if not built then
-				return false, idx_err
-			end
-			fresh_cache[key] = built
-			idx = built
-		end
-		local latest = sidecar.discover(asset.dir, asset.name, rules, idx.dir_idx, idx.subdir_indices)
-		if sidecar_signature(latest) ~= sidecar_signature(asset.sidecars) then
-			return false, "Sidecar files changed during confirmation; aborting without moving files. Please re-run rename."
 		end
 	end
 	return true, nil
@@ -1390,13 +1287,13 @@ function M.run(args, cfg, get_scope)
 		end
 	end
 
-	local resolved_meta = resolve_asset_meta(collected.assets, meta_by_path)
-	local prescan_ok, prescan_err = prescan_target_dirs(collected.assets, resolved_meta, collected.index_dir, folder_fmt)
+	local meta_by_ci = index_meta_by_ci(meta_by_path)
+	local prescan_ok, prescan_err = prescan_target_dirs(collected.assets, meta_by_ci, collected.index_dir, folder_fmt)
 	if not prescan_ok then
 		return notify(tostring(prescan_err), "error")
 	end
 
-	local plan = M.plan(collected.assets, resolved_meta, collected.existing_set, run_cfg)
+	local plan = M.plan(collected.assets, meta_by_path, collected.existing_set, run_cfg)
 	if #plan.ops == 0 then
 		local conflict_note = ""
 		if #plan.conflicts > 0 then
@@ -1416,11 +1313,6 @@ function M.run(args, cfg, get_scope)
 
 	if not confirm_plan(plan, scope, run_cfg, flags.dry_run) then
 		return
-	end
-
-	local fresh_ok, fresh_err = verify_sidecars_unchanged(collected.assets, run_cfg)
-	if not fresh_ok then
-		return notify(tostring(fresh_err), "warn")
 	end
 
 	local res = M.commit_ops(plan.ops, {

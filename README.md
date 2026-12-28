@@ -32,7 +32,7 @@ A unified [Yazi](https://yazi-rs.github.io) plugin for photography workflows: fa
   - **Synchronized Sidecar Renaming**: atomically binds primary files with Nikon NX Studio (`NKSC_PARAM/<file>.nksc`) and XMP (`<file>.xmp` / `<stem>.xmp`) sidecars by default, with built-in optional DxO (`<file>.dop`) support via `rename.sidecars = { "nksc", "xmp", "dop" }` — preventing collision-counter drift or mismatched sidecars
   - **Date-Folder Grouping (`--group` / `rename.group_by_date`)**: optionally organizes renamed photos, videos, and their sidecars (including `NKSC_PARAM/*.nksc`) into date subdirectories (e.g. `2026-05-12/` or `2026/2026-05-12/`) with anti-double-nesting idempotency, destination collision pre-scanning, and transactional directory rollback
   - **RAW + JPG Pairing**: keeps same-shot RAW+JPG pairs aligned with the same collision suffix
-  - **Safe by Default**: idempotent on already-renamed bursts, resolves rename chains and cycles without overwriting, checks target absence before both forward moves and rollbacks, supports `--dry-run`, and requires `ya.confirm` approval before modifying disk *(pause external writers to the target directory during batch rename since Yazi `26.9.1`'s `fs.rename` overwrites on POSIX)*
+  - **Safe by Default**: idempotent on already-renamed bursts, refuses case-colliding duplicates in the same directory and ambiguous shared sidecars, resolves rename chains and cycles without overwriting, checks target absence before both forward moves and rollbacks, supports `--dry-run`, and requires `ya.confirm` approval before modifying disk *(do not concurrently modify the target directory while batch rename runs, as Yazi `26.9.1`'s `fs.rename` overwrites on POSIX)*
 
 ## Requirements
 

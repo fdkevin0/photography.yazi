@@ -4,27 +4,19 @@ local util = require(".util")
 
 local M = {}
 
--- Build a deterministic filename index preserving exact spelling AND sorted case-folded candidate lists.
+-- Build a lowercase filename index; mark case-colliding duplicates in the same directory as `false`.
 function M.index_names(names)
-	local exact, by_ci = {}, {}
+	local by_ci = {}
 	for _, n in ipairs(names or {}) do
-		if not exact[n] then
-			exact[n] = true
-			local lower = n:lower()
-			local list = by_ci[lower]
-			if not list then
-				by_ci[lower] = { n }
-			else
-				list[#list + 1] = n
-			end
+		local lower = n:lower()
+		local prev = by_ci[lower]
+		if prev == nil then
+			by_ci[lower] = n
+		elseif prev ~= n then
+			by_ci[lower] = false
 		end
 	end
-	for _, list in pairs(by_ci) do
-		if #list > 1 then
-			table.sort(list)
-		end
-	end
-	return { exact = exact, by_ci = by_ci }
+	return by_ci
 end
 
 -- Resolve active declarative sidecar rules from config.
@@ -32,8 +24,7 @@ end
 function M.active_rules(cfg)
 	local rename_cfg = (cfg and cfg.rename) or {}
 	local defs = rename_cfg.sidecar_defs or {}
-	local rules = {}
-	local seen = {}
+	local rules, seen = {}, {}
 	for _, key in ipairs(rename_cfg.sidecars or {}) do
 		local lower_key = type(key) == "string" and key:lower() or nil
 		local def = lower_key and (defs[key] or defs[lower_key])
@@ -50,101 +41,27 @@ function M.active_rules(cfg)
 	return rules
 end
 
-local function dir_has_exact_stem(dir_index, cand_stem, ignore_name)
-	if type(dir_index) ~= "table" or type(dir_index.exact) ~= "table" then
-		return false
-	end
-	for name in pairs(dir_index.exact) do
-		if name ~= ignore_name and util.split_ext(name) == cand_stem then
-			return true
-		end
-	end
-	return false
-end
-
-local function dir_has_folded_primary_sibling(dir_index, filename, stem, use_full_primary, ignore_name)
-	if type(dir_index) ~= "table" then
-		return false
-	end
-	if use_full_primary then
-		local list = dir_index.by_ci and dir_index.by_ci[filename:lower()]
-		return list ~= nil and #list > 1
-	end
-	local lower_stem = stem:lower()
-	local distinct_stems = {}
-	for name in pairs(dir_index.exact or {}) do
-		if name ~= ignore_name then
-			local s = util.split_ext(name)
-			if s:lower() == lower_stem then
-				distinct_stems[s] = true
-			end
-		end
-	end
-	local count = 0
-	for _ in pairs(distinct_stems) do
-		count = count + 1
-	end
-	return count > 1
-end
-
-local function resolve_candidate(candidates, base, dir_index, filename, use_full_primary, subdir)
-	local exact_matches = {}
-	for _, cand in ipairs(candidates) do
-		if util.split_ext(cand) == base then
-			exact_matches[#exact_matches + 1] = cand
-		end
-	end
-	if #exact_matches == 1 then
-		return exact_matches[1], nil
-	end
-	if #exact_matches > 1 then
-		return exact_matches[1], "ambiguous sidecars: " .. table.concat(exact_matches, ", ")
-	end
-	if #candidates > 1 then
-		return candidates[1], "ambiguous sidecars: " .. table.concat(candidates, ", ")
-	end
-	local cand = candidates[1]
-	local cand_base = util.split_ext(cand)
-	local ignore_name = subdir == nil and cand or nil
-	-- Never steal a folded sidecar whose exact base belongs to another primary in the directory.
-	if use_full_primary and dir_index and dir_index.exact and dir_index.exact[cand_base] then
-		return nil, nil
-	end
-	if not use_full_primary and dir_has_exact_stem(dir_index, cand_base, ignore_name) then
-		return nil, nil
-	end
-	if dir_has_folded_primary_sibling(dir_index, filename, base, use_full_primary, ignore_name) then
-		return cand, "ambiguous folded sidecar: " .. cand
-	end
-	return cand, nil
-end
-
--- Match sidecar `<base>.<ext>` inside `index`: exact base casing first, folded fallback only when unique on both sides.
-local function match_sidecar(found, kind, primary_dir, subdir, dir_index, index, filename, base, key, use_full_primary)
-	if type(index) ~= "table" or type(index.by_ci) ~= "table" then
+-- Match sidecar `<base>.<ext>` inside `index`; refuse case-colliding sidecars in the same directory.
+local function match_sidecar(found, kind, primary_dir, subdir, index, key, use_full_primary)
+	if type(index) ~= "table" then
 		return nil
 	end
-	local candidates = index.by_ci[key]
-	if not candidates or #candidates == 0 then
-		return nil
-	end
-
-	local actual, ambig_reason = resolve_candidate(candidates, base, dir_index, filename, use_full_primary, subdir)
-	if not actual then
+	local actual = index[key]
+	if actual == nil then
 		return nil
 	end
 
 	local from_dir = subdir and util.join_path(primary_dir, subdir) or primary_dir
 	local mode = use_full_primary and "full" or "stem"
-	if ambig_reason then
+	if actual == false then
 		found[#found + 1] = {
 			kind = kind,
 			mode = mode,
-			from = util.join_path(from_dir, actual),
+			from = util.join_path(from_dir, key),
 			ambiguous = true,
-			reason = ambig_reason,
+			reason = "case-colliding sidecars in directory: " .. key,
 		}
-		return actual
+		return false
 	end
 
 	local _, sc_ext = util.split_ext(actual)
@@ -186,24 +103,13 @@ function M.discover(dir, filename, rules, dir_index, subdir_indices)
 
 		local full_hit
 		if rule.mode ~= "stem" then
-			full_hit = match_sidecar(
-				found,
-				rule.name,
-				dir,
-				rule.subdir,
-				dir_index,
-				index,
-				filename,
-				filename,
-				lower_file .. suffix,
-				true
-			)
+			full_hit = match_sidecar(found, rule.name, dir, rule.subdir, index, lower_file .. suffix, true)
 		end
 		if rule.mode ~= "full" then
 			local stem_key = lower_stem .. suffix
-			local same_as_full = full_hit and (lower_stem .. suffix) == (lower_file .. suffix)
+			local same_as_full = full_hit ~= nil and stem_key == (lower_file .. suffix)
 			if not same_as_full then
-				match_sidecar(found, rule.name, dir, rule.subdir, dir_index, index, filename, stem, stem_key, false)
+				match_sidecar(found, rule.name, dir, rule.subdir, index, stem_key, false)
 			end
 		end
 	end
