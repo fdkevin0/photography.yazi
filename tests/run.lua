@@ -279,7 +279,7 @@ local function with_yazi_env(opts, fn)
 		last_magick_args = nil,
 		exif_probe_calls = 0,
 		exif_batch_calls = 0,
-		confirm_answer = opts.confirm_answer ~= false,
+		confirm_answer = opts.confirm_answer == nil and true or opts.confirm_answer,
 		which_on = opts.which_on,
 		which_seq = opts.which_seq,
 	}
@@ -402,7 +402,12 @@ local function with_yazi_env(opts, fn)
 		sleep = function() end,
 		err = function() end,
 		notify = function(n) env.notifications[#env.notifications + 1] = n end,
-		confirm = function() return env.confirm_answer end,
+		confirm = function()
+			if type(env.confirm_answer) == "function" then
+				return env.confirm_answer(env)
+			end
+			return env.confirm_answer
+		end,
 		which = function(spec)
 			env.which_calls[#env.which_calls + 1] = { silent = spec.silent == true, count = #(spec.cands or {}) }
 			local target = env.which_on
@@ -684,9 +689,9 @@ test("rename.plan locks NKSC_PARAM to its burst NEF without drift", function()
 		["/shoot/DSC_0002.NEF"] = { Make = "NIKON", DateTimeOriginal = "2026:05:12 18:11:59", SubSecTimeOriginal = "42" },
 	}
 	local existing = {
-		["/shoot/dsc_0001.nef"] = true,
-		["/shoot/dsc_0002.nef"] = true,
-		["/shoot/nksc_param/dsc_0002.nef.nksc"] = true,
+		["/shoot/DSC_0001.NEF"] = true,
+		["/shoot/DSC_0002.NEF"] = true,
+		["/shoot/NKSC_PARAM/DSC_0002.NEF.nksc"] = true,
 	}
 
 	local plan = rename.plan(assets, meta, existing, config.resolve())
@@ -722,7 +727,7 @@ test(
 		}
 		local existing = {}
 		for _, n in ipairs(dir_names) do
-			existing["/trip/" .. n:lower()] = true
+			existing["/trip/" .. n] = true
 		end
 
 		local plan = rename.plan(assets, meta, existing, config.resolve())
@@ -771,7 +776,7 @@ test(
 				SubSecTimeOriginal = "11",
 			},
 			["C:/Shoot/DSC00001.ARW"] = { Make = "SONY", DateTimeOriginal = "2026:05:12 18:12:00", ShutterCount = 777 },
-		}, { ["c:\\shoot\\dsc_0001.nef"] = true, ["c:\\shoot\\dsc00001.arw"] = true }, win_cfg)
+		}, { ["C:\\Shoot\\DSC_0001.NEF"] = true, ["C:\\Shoot\\DSC00001.ARW"] = true }, win_cfg)
 		local by_old = {}
 		for _, op in ipairs(win_plan.logical_ops) do
 			by_old[op.old_name] = op.new_name
@@ -800,8 +805,8 @@ test("rename.plan is idempotent, resolves cycles/chains, and commit_ops rolls ba
 		},
 	}
 	local idem = rename.plan(assets, meta, {
-		["/done/2026-05-12_181159_42.nef"] = true,
-		["/done/nksc_param/2026-05-12_181159_42.nef.nksc"] = true,
+		["/done/2026-05-12_181159_42.NEF"] = true,
+		["/done/NKSC_PARAM/2026-05-12_181159_42.NEF.nksc"] = true,
 	}, config.resolve())
 	assert_eq(#idem.ops, 0, "idempotent plan emits 0 ops")
 	assert_eq(idem.counts.unchanged, 1, "counted as unchanged")
@@ -811,7 +816,7 @@ test("rename.plan is idempotent, resolves cycles/chains, and commit_ops rolls ba
 		{ from = "/d/B.NEF", to = "/d/A.NEF", kind = "photo" },
 		{ from = "/d/C.NEF", to = "/d/D.NEF", kind = "photo" },
 		{ from = "/d/D.NEF", to = "/d/E.NEF", kind = "photo" },
-	}, { ["/d/a.nef"] = true, ["/d/b.nef"] = true, ["/d/c.nef"] = true, ["/d/d.nef"] = true })
+	}, { ["/d/A.NEF"] = true, ["/d/B.NEF"] = true, ["/d/C.NEF"] = true, ["/d/D.NEF"] = true })
 	local swapped = create_mock_fs({
 		["/d/A.NEF"] = "A",
 		["/d/B.NEF"] = "B",
@@ -827,7 +832,7 @@ test("rename.plan is idempotent, resolves cycles/chains, and commit_ops rolls ba
 	local swap_ops = rename.resolve_execution_order({
 		{ from = "/d/A.NEF", to = "/d/B.NEF", kind = "photo" },
 		{ from = "/d/B.NEF", to = "/d/A.NEF", kind = "photo" },
-	}, { ["/d/a.nef"] = true, ["/d/b.nef"] = true })
+	}, { ["/d/A.NEF"] = true, ["/d/B.NEF"] = true })
 	local res = rename.commit_ops(swap_ops, mfs:as_commit_io({ fail_on_rename_call = 3 }))
 	assert_eq(res.ok, false, "aborts on failure")
 	assert_eq(res.rolled_back, 2, "rolled back prior steps")
@@ -865,12 +870,12 @@ test(
 			["/shoot/DSC_0001.JPG"] = { Make = "NIKON", DateTimeOriginal = "2026:05:12 18:11:59" },
 			["/shoot/CLIP_01.MP4"] = { CreationDate = "2026:05:13 09:00:00+09:00" },
 		}, {
-			["/shoot/dsc_0001.nef"] = true,
-			["/shoot/dsc_0001.jpg"] = true,
-			["/shoot/dsc_0001.xmp"] = true,
-			["/shoot/clip_01.mp4"] = true,
-			["/shoot/nksc_param/dsc_0001.nef.nksc"] = true,
-			["/shoot/2026/2026-05-12/2026-05-12_181159_42.nef"] = true,
+			["/shoot/DSC_0001.NEF"] = true,
+			["/shoot/DSC_0001.JPG"] = true,
+			["/shoot/DSC_0001.xmp"] = true,
+			["/shoot/CLIP_01.MP4"] = true,
+			["/shoot/NKSC_PARAM/DSC_0001.NEF.nksc"] = true,
+			["/shoot/2026/2026-05-12/2026-05-12_181159_42.NEF"] = true,
 		}, cfg)
 
 		assert_eq(plan.counts.folders, 2, "2 distinct destination folders")
@@ -908,7 +913,7 @@ test(
 				DateTimeOriginal = "2026:05:12 19:00:00",
 				SubSecTimeOriginal = "10",
 			},
-		}, { [nested .. "/2026-05-12_181159_42.nef"] = true, [nested .. "/dsc_0099.nef"] = true }, cfg)
+		}, { [nested .. "/2026-05-12_181159_42.NEF"] = true, [nested .. "/DSC_0099.NEF"] = true }, cfg)
 		assert_eq(nested_plan.counts.unchanged, 1, "already-renamed file stays unchanged")
 		assert_eq(nested_plan.counts.folders, 0, "no nested folder created")
 		assert_eq(nested_plan.logical_ops[1].to, nested .. "/2026-05-12_190000_10.NEF", "renames in place without nesting")
@@ -2010,6 +2015,268 @@ test(
 		if not ok then
 			error(err, 0)
 		end
+	end
+)
+
+test("PR #7 review S1/S2/S3/S4: exact sidecars, 1:1 meta binding, mixed-case ordering, and shared sidecars", function()
+	local cfg = config.resolve()
+
+	-- S1: A.NEF + a.NEF with NKSC_PARAM/A.NEF.nksc + a.NEF.nksc across BOTH enumeration orders
+	for _, nksc_order in ipairs({
+		{ "A.NEF.nksc", "a.NEF.nksc" },
+		{ "a.NEF.nksc", "A.NEF.nksc" },
+	}) do
+		local dir = "/s1"
+		local dir_names = { "A.NEF", "a.NEF" }
+		local existing = {
+			["/s1/A.NEF"] = true,
+			["/s1/a.NEF"] = true,
+			["/s1/NKSC_PARAM/A.NEF.nksc"] = true,
+			["/s1/NKSC_PARAM/a.NEF.nksc"] = true,
+		}
+		local meta = {
+			["/s1/A.NEF"] = { Make = "NIKON", DateTimeOriginal = "2026:01:02 03:04:05" },
+			["/s1/a.NEF"] = { Make = "NIKON", DateTimeOriginal = "2026:01:02 03:04:06" },
+		}
+
+		-- Select only A.NEF
+		local pA = rename.plan({ make_asset(dir, "A.NEF", "photo", dir_names, nksc_order) }, meta, existing, cfg)
+		local fA = create_mock_fs({
+			["/s1/A.NEF"] = "RAW_A",
+			["/s1/a.NEF"] = "RAW_a",
+			["/s1/NKSC_PARAM/A.NEF.nksc"] = "EDIT_A",
+			["/s1/NKSC_PARAM/a.NEF.nksc"] = "EDIT_a",
+		}):apply_ops(pA.ops)
+		assert_eq(fA["/s1/2026-01-02_030405.NEF"], "RAW_A", "S1 single A.NEF moved")
+		assert_eq(fA["/s1/NKSC_PARAM/2026-01-02_030405.NEF.nksc"], "EDIT_A", "S1 moved A.NEF.nksc, not a.NEF.nksc")
+		assert_eq(fA["/s1/a.NEF"], "RAW_a", "S1 untouched a.NEF")
+		assert_eq(fA["/s1/NKSC_PARAM/a.NEF.nksc"], "EDIT_a", "S1 untouched a.NEF.nksc")
+
+		-- Select only a.NEF
+		local pa = rename.plan({ make_asset(dir, "a.NEF", "photo", dir_names, nksc_order) }, meta, existing, cfg)
+		local fa = create_mock_fs({
+			["/s1/A.NEF"] = "RAW_A",
+			["/s1/a.NEF"] = "RAW_a",
+			["/s1/NKSC_PARAM/A.NEF.nksc"] = "EDIT_A",
+			["/s1/NKSC_PARAM/a.NEF.nksc"] = "EDIT_a",
+		}):apply_ops(pa.ops)
+		assert_eq(fa["/s1/2026-01-02_030406.NEF"], "RAW_a", "S1 single a.NEF moved")
+		assert_eq(fa["/s1/NKSC_PARAM/2026-01-02_030406.NEF.nksc"], "EDIT_a", "S1 moved a.NEF.nksc")
+		assert_eq(fa["/s1/NKSC_PARAM/A.NEF.nksc"], "EDIT_A", "S1 untouched A.NEF.nksc")
+
+		-- Full directory run
+		local pBoth = rename.plan({
+			make_asset(dir, "A.NEF", "photo", dir_names, nksc_order),
+			make_asset(dir, "a.NEF", "photo", dir_names, nksc_order),
+		}, meta, existing, cfg)
+		local fBoth = create_mock_fs({
+			["/s1/A.NEF"] = "RAW_A",
+			["/s1/a.NEF"] = "RAW_a",
+			["/s1/NKSC_PARAM/A.NEF.nksc"] = "EDIT_A",
+			["/s1/NKSC_PARAM/a.NEF.nksc"] = "EDIT_a",
+		}):apply_ops(pBoth.ops)
+		assert_eq(fBoth["/s1/NKSC_PARAM/2026-01-02_030405.NEF.nksc"], "EDIT_A", "S1 full dir A.NEF keeps EDIT_A")
+		assert_eq(fBoth["/s1/NKSC_PARAM/2026-01-02_030406.NEF.nksc"], "EDIT_a", "S1 full dir a.NEF keeps EDIT_a")
+	end
+
+	-- S1: ambiguous dual-casing sidecars (A.NEF.nksc + A.NEF.NKSC) blocked; unique folded stem sidecar works
+	local amb_plan = rename.plan(
+		{ make_asset("/s1", "A.NEF", "photo", { "A.NEF" }, { "A.NEF.nksc", "A.NEF.NKSC" }) },
+		{ ["/s1/A.NEF"] = { Make = "NIKON", DateTimeOriginal = "2026:01:02 03:04:05" } },
+		{ ["/s1/A.NEF"] = true, ["/s1/NKSC_PARAM/A.NEF.nksc"] = true, ["/s1/NKSC_PARAM/A.NEF.NKSC"] = true },
+		cfg
+	)
+	assert_eq(#amb_plan.ops, 0, "S1 dual-casing sidecars produce 0 ops")
+	assert_eq(amb_plan.counts.conflicts, 1, "S1 dual-casing sidecars flagged as conflict")
+
+	local folded_xmp =
+		sidecar.discover("/s1", "IMG.JPG", sidecar.active_rules(cfg), sidecar.index_names({ "IMG.JPG", "img.xmp" }), {})
+	assert_eq(#folded_xmp, 1, "S1 unique folded stem xmp still discovered")
+	assert_eq(folded_xmp[1].ambiguous, nil, "S1 unique folded stem xmp is unambiguous")
+
+	-- S2: A.NEF + a.NEF with only A.NEF metadata must NOT assign A.NEF's date to a.NEF
+	local s2_plan = rename.plan({
+		make_asset("/s2", "A.NEF", "photo", { "A.NEF", "a.NEF" }),
+		make_asset("/s2", "a.NEF", "photo", { "A.NEF", "a.NEF" }),
+	}, {
+		["/s2/A.NEF"] = { Make = "NIKON", DateTimeOriginal = "2026:01:02 03:04:05" },
+	}, { ["/s2/A.NEF"] = true, ["/s2/a.NEF"] = true }, cfg)
+	assert_eq(s2_plan.counts.photos, 1, "S2 only A.NEF renames")
+	assert_eq(s2_plan.counts.skipped, 1, "S2 a.NEF skipped without borrowing A.NEF metadata")
+	assert_eq(s2_plan.logical_ops[1].from, "/s2/A.NEF", "S2 renamed path is A.NEF")
+
+	-- S2 positive: single Windows path with different drive-letter casing still binds 1:1
+	local win_plan = rename.plan({
+		{
+			path = "C:\\Shoot\\DSC_0001.NEF",
+			dir = "C:\\Shoot",
+			name = "DSC_0001.NEF",
+			stem = "DSC_0001",
+			ext = "NEF",
+			kind = "photo",
+			sidecars = {},
+		},
+	}, {
+		["c:/Shoot/DSC_0001.NEF"] = { Make = "NIKON", DateTimeOriginal = "2026:01:02 03:04:05" },
+	}, { ["C:\\Shoot\\DSC_0001.NEF"] = true }, cfg)
+	assert_eq(win_plan.counts.photos, 1, "S2 single Windows drive-letter casing fallback still binds")
+
+	-- S3: mixed-case chain & mixed-case cycle on a simulated case-insensitive filesystem (macOS/Windows)
+	local function run_ci_fs(initial, raw_ops)
+		local store = {}
+		for p, v in pairs(initial) do
+			store[p] = v
+		end
+		local function find_ci(target)
+			local want = util.norm_path(target)
+			for p in pairs(store) do
+				if util.norm_path(p) == want then
+					return p
+				end
+			end
+			return nil
+		end
+		local existing = {}
+		for p in pairs(initial) do
+			existing[p] = true
+		end
+		local ordered, blocked = rename.resolve_execution_order(raw_ops, existing)
+		assert_eq(#blocked, 0, "S3 no blocked ops")
+		local res = rename.commit_ops(ordered, {
+			stat = function(p) return find_ci(p) and "file" or nil, nil end,
+			rename = function(a, b)
+				local src = find_ci(a)
+				if not src then
+					return false, "ENOENT"
+				end
+				if find_ci(b) then
+					return false, "EEXIST"
+				end
+				store[b] = store[src]
+				store[src] = nil
+				return true
+			end,
+		})
+		return res, store, ordered
+	end
+
+	local chain_res, chain_store, chain_ordered = run_ci_fs({
+		["/s3/0001.JPG"] = "FIRST",
+		["/s3/2026-01-02_030405.jpg"] = "SECOND",
+	}, {
+		{ from = "/s3/0001.JPG", to = "/s3/2026-01-02_030405.JPG", kind = "photo" },
+		{ from = "/s3/2026-01-02_030405.jpg", to = "/s3/2026-01-02_030406.jpg", kind = "photo" },
+	})
+	assert_eq(chain_res.ok, true, "S3 mixed-case chain succeeds on CI filesystem")
+	assert_eq(chain_ordered[1].from, "/s3/2026-01-02_030405.jpg", "S3 vacates .jpg before moving .JPG")
+	assert_eq(chain_store["/s3/2026-01-02_030405.JPG"], "FIRST", "S3 FIRST content preserved")
+	assert_eq(chain_store["/s3/2026-01-02_030406.jpg"], "SECOND", "S3 SECOND content preserved")
+
+	local cyc_res, cyc_store = run_ci_fs({
+		["/s3/A.JPG"] = "VAL_A",
+		["/s3/B.JPG"] = "VAL_B",
+	}, {
+		{ from = "/s3/A.JPG", to = "/s3/B.jpg", kind = "photo" },
+		{ from = "/s3/B.JPG", to = "/s3/A.jpg", kind = "photo" },
+	})
+	assert_eq(cyc_res.ok, true, "S3 mixed-case cycle succeeds on CI filesystem")
+	assert_eq(cyc_store["/s3/B.jpg"], "VAL_A", "S3 cycle A->b")
+	assert_eq(cyc_store["/s3/A.jpg"], "VAL_B", "S3 cycle B->a")
+
+	local linux_ordered, linux_blocked = rename.resolve_execution_order({
+		{ from = "/s3/A.NEF", to = "/s3/C.NEF", kind = "photo" },
+		{ from = "/s3/a.NEF", to = "/s3/D.NEF", kind = "photo" },
+	}, { ["/s3/A.NEF"] = true, ["/s3/a.NEF"] = true })
+	assert_eq(#linux_blocked, 0, "S3 distinct Linux files move cleanly")
+	local linux_files = create_mock_fs({ ["/s3/A.NEF"] = "UP", ["/s3/a.NEF"] = "LO" }):apply_ops(linux_ordered)
+	assert_eq(linux_files["/s3/C.NEF"], "UP", "S3 Linux A->C")
+	assert_eq(linux_files["/s3/D.NEF"], "LO", "S3 Linux a->D")
+
+	-- S4: skipped sibling + partial selection with shared XMP must block IMG.JPG and keep IMG.xmp
+	local s4_names = { "IMG.JPG", "IMG.NEF", "IMG.xmp", "OTHER.NEF" }
+	local s4_existing = {
+		["/s4/IMG.JPG"] = true,
+		["/s4/IMG.NEF"] = true,
+		["/s4/IMG.xmp"] = true,
+		["/s4/OTHER.NEF"] = true,
+	}
+	local s4_skip = rename.plan({
+		make_asset("/s4", "IMG.JPG", "photo", s4_names),
+		make_asset("/s4", "IMG.NEF", "photo", s4_names),
+		make_asset("/s4", "OTHER.NEF", "photo", s4_names),
+	}, {
+		["/s4/IMG.JPG"] = { Make = "NIKON", DateTimeOriginal = "2026:01:02 03:04:05" },
+		["/s4/OTHER.NEF"] = { Make = "NIKON", DateTimeOriginal = "2026:01:02 03:04:10" },
+	}, s4_existing, cfg)
+	assert_eq(s4_skip.counts.skipped, 1, "S4 IMG.NEF skipped (no timestamp)")
+	assert_eq(s4_skip.counts.conflicts, 1, "S4 IMG.JPG blocked due to skipped sibling sharing IMG.xmp")
+	assert_eq(s4_skip.counts.photos, 1, "S4 unrelated OTHER.NEF still renames")
+	local s4_files = create_mock_fs({
+		["/s4/IMG.JPG"] = "JPG",
+		["/s4/IMG.NEF"] = "NEF",
+		["/s4/IMG.xmp"] = "XMP",
+		["/s4/OTHER.NEF"] = "OTH",
+	}):apply_ops(s4_skip.ops)
+	assert_eq(s4_files["/s4/IMG.xmp"], "XMP", "S4 IMG.xmp preserved alongside skipped IMG.NEF")
+	assert_eq(s4_files["/s4/2026-01-02_030410.NEF"], "OTH", "S4 OTHER.NEF renamed cleanly")
+
+	-- S4: partial selection of only IMG.JPG while unselected IMG.NEF sits on disk
+	local s4_partial = rename.plan({
+		make_asset("/s4", "IMG.JPG", "photo", s4_names),
+	}, {
+		["/s4/IMG.JPG"] = { Make = "NIKON", DateTimeOriginal = "2026:01:02 03:04:05" },
+	}, s4_existing, cfg)
+	assert_eq(#s4_partial.ops, 0, "S4 partial selection emits 0 ops")
+	assert_eq(s4_partial.counts.conflicts, 1, "S4 partial selection blocks IMG.JPG sharing IMG.xmp")
+
+	-- S4 contrast: partial selection with full-mode NKSC (not shared with IMG.NEF) still succeeds
+	local s4_full = rename.plan({
+		make_asset("/s4", "IMG.JPG", "photo", { "IMG.JPG", "IMG.NEF" }, { "IMG.JPG.nksc" }),
+	}, {
+		["/s4/IMG.JPG"] = { Make = "NIKON", DateTimeOriginal = "2026:01:02 03:04:05" },
+	}, {
+		["/s4/IMG.JPG"] = true,
+		["/s4/IMG.NEF"] = true,
+		["/s4/NKSC_PARAM/IMG.JPG.nksc"] = true,
+	}, cfg)
+	assert_eq(s4_full.counts.photos, 1, "S4 full-mode sidecar owned solely by IMG.JPG still renames")
+end)
+
+test(
+	"PR #7 review S5: post-confirm fresh sidecar check aborts without moving files when NKSC is written during confirm",
+	function()
+		local nksc_mod = require(".nksc")
+		with_yazi_env({
+			cwd = "/shoot",
+			files = { ["/shoot/DSC_0001.NEF"] = "RAW_1" },
+			dirs = { ["/shoot"] = true, ["/cache"] = true },
+			confirm_answer = function()
+				local state, werr = nksc_mod.write("/shoot/DSC_0001.NEF", { rating = 5 }, config.resolve())
+				assert_eq(werr, nil, "S5 nksc.write succeeds during confirm")
+				assert_eq(state and state.rating, 5, "S5 nksc.write recorded rating=5")
+				return true
+			end,
+			exif_by_path = {
+				["/shoot/DSC_0001.NEF"] = {
+					SourceFile = "/shoot/DSC_0001.NEF",
+					Make = "NIKON",
+					DateTimeOriginal = "2026:05:12 18:11:59",
+				},
+			},
+		}, function(plugin, env)
+			plugin:entry({ args = { "rename" } })
+			assert_eq(env.files["/shoot/DSC_0001.NEF"], "RAW_1", "S5 primary NEF not moved after sidecar appeared")
+			assert_true(
+				env.files["/shoot/NKSC_PARAM/DSC_0001.NEF.nksc"] ~= nil,
+				"S5 newly created NKSC preserved and not orphaned"
+			)
+			assert_eq(env.files["/shoot/2026-05-12_181159.NEF"], nil, "S5 no renamed destination created")
+			assert_true(
+				env.notifications[#env.notifications].level == "warn"
+					and env.notifications[#env.notifications].content:find("Sidecar files changed", 1, true) ~= nil,
+				"S5 notifies user why rename aborted"
+			)
+		end)
 	end
 )
 
