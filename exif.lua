@@ -167,13 +167,23 @@ function M.probe(path, cfg)
 	return M.normalize_meta(parsed[1], path, cfg), nil
 end
 
--- Extract a specific embedded JPEG tag (or try fallback order if tag is nil).
+-- Extract embedded JPEG preview, trying `preferred_tag` first and falling back through `preview_order`.
 -- If preferred_tag == false, probe already proved no embedded preview exists; short-circuit immediately.
 function M.extract_preview(path, cfg, preferred_tag)
 	if preferred_tag == false then
 		return nil, "No embedded JPEG preview found"
 	end
-	local tags = preferred_tag and { preferred_tag } or M.preview_order(path, cfg)
+	local tags, seen = {}, {}
+	if type(preferred_tag) == "string" and preferred_tag ~= "" then
+		tags[1] = preferred_tag
+		seen[preferred_tag] = true
+	end
+	for _, tag in ipairs(M.preview_order(path, cfg)) do
+		if not seen[tag] then
+			seen[tag] = true
+			tags[#tags + 1] = tag
+		end
+	end
 	for _, tag in ipairs(tags) do
 		local output, err, spawn_failed = util.run_cmd(cfg.exiftool, { "-b", "-" .. tag, "--", path })
 		if output and output.stdout ~= "" then

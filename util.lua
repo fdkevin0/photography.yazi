@@ -10,12 +10,28 @@ function M.local_path(url)
 	return nil
 end
 
--- Cross-platform path key normalization (Windows backslashes vs ExifTool forward slashes).
-function M.norm_path(path)
+-- Exact slash-normalized file identity (preserves case on case-sensitive filesystems).
+function M.clean_path(path)
 	if type(path) ~= "string" then
 		return ""
 	end
-	return path:gsub("\\", "/"):lower()
+	return (path:gsub("\\", "/"))
+end
+
+-- Case-insensitive path key (used only for portable collision checks and case-insensitive indices).
+function M.norm_path(path) return M.clean_path(path):lower() end
+
+-- True when an OS/Yazi fs error explicitly represents ENOENT / NotFound.
+function M.is_not_found_err(err)
+	if err == nil then
+		return false
+	end
+	local msg = tostring(err):lower()
+	return msg:find("not found", 1, true) ~= nil
+		or msg:find("no such file", 1, true) ~= nil
+		or msg:find("cannot find", 1, true) ~= nil
+		or msg:find("enoent", 1, true) ~= nil
+		or msg:find("os error 2)", 1, true) ~= nil
 end
 
 function M.join_path(dir, name)

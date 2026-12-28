@@ -1703,6 +1703,316 @@ test(
 	end
 )
 
+-- ---------------------------------------------------------------------------
+-- 5. Hardening regression suite (external audit items 01-09 + real-disk tests)
+-- ---------------------------------------------------------------------------
+test(
+	"audit 01/02/03/05/08/09: identity, rollback safety, 11+ burst idempotency, calendar, shared XMP, and cycle termination",
+	function()
+		-- 01: Case-sensitive file identity with lowercase_ext=true (both planner and commit_ops temp-hop guard)
+		local lower_cfg = config.resolve({ rename = { lowercase_ext = true } })
+		local case_plan = rename.plan(
+			{ make_asset("/shoot", "2026-05-12_181159.JPG", "photo", { "2026-05-12_181159.JPG", "2026-05-12_181159.jpg" }) },
+			{
+				["/shoot/2026-05-12_181159.JPG"] = { Make = "NIKON", DateTimeOriginal = "2026:05:12 18:11:59" },
+				["/shoot/2026-05-12_181159.jpg"] = { Make = "SONY", DateTimeOriginal = "2020:01:01 00:00:00" },
+			},
+			{ ["/shoot/2026-05-12_181159.JPG"] = true, ["/shoot/2026-05-12_181159.jpg"] = true },
+			lower_cfg
+		)
+		assert_eq(
+			case_plan.logical_ops[1].to,
+			"/shoot/2026-05-12_181159-1.jpg",
+			"01: avoids clobbering existing lowercase jpg"
+		)
+
+		-- Case-only rename without conflict hops through a temp file so commit_ops enforces one universal no-overwrite rule
+		local case_only_ops = rename.resolve_execution_order(
+			{ { from = "/shoot/A.JPG", to = "/shoot/A.jpg", kind = "photo" } },
+			{ ["/shoot/A.JPG"] = true }
+		)
+		assert_eq(#case_only_ops, 2, "01: case-only rename expands into 2-step temp hop")
+
+		-- 02: Rollback refuses to overwrite new concurrent file at original path and reports unrecovered paths
+		local rb_fs = create_mock_fs({ ["/d/A.NEF"] = "ORIG_A", ["/d/B.NEF"] = "ORIG_B" })
+		local calls = 0
+		local rb_res = rename.commit_ops({
+			{ from = "/d/A.NEF", to = "/d/A_NEW.NEF", kind = "photo" },
+			{ from = "/d/B.NEF", to = "/d/B_NEW.NEF", kind = "photo" },
+		}, {
+			stat = function(p) return rb_fs:stat(p) end,
+			rename = function(a, b)
+				calls = calls + 1
+				if calls == 1 then
+					local ok = rb_fs:rename(a, b, false)
+					rb_fs.files["/d/A.NEF"] = "NEW_CONCURRENT_FILE" -- external writer occupies A after step 1
+					return ok
+				elseif calls == 2 then
+					return false, "simulated EIO"
+				end
+				return rb_fs:rename(a, b, false)
+			end,
+		})
+		assert_eq(rb_res.ok, false, "02: commit aborted on step 2")
+		assert_eq(rb_res.rollback_failed, 1, "02: rollback refused to overwrite concurrent file")
+		assert_eq(#rb_res.unrecovered, 1, "02: lists unrecovered path")
+		assert_eq(rb_res.unrecovered[1].from, "/d/A_NEW.NEF", "02: unrecovered current location")
+		assert_eq(rb_res.unrecovered[1].to, "/d/A.NEF", "02: unrecovered intended restore path")
+		assert_eq(rb_fs.files["/d/A.NEF"], "NEW_CONCURRENT_FILE", "02: new concurrent file preserved")
+		assert_eq(rb_fs.files["/d/A_NEW.NEF"], "ORIG_A", "02: original moved file preserved")
+
+		-- Non-NotFound stat error aborts commit upfront without calling rename
+		local stat_err_renames = 0
+		local stat_err_res = rename.commit_ops({ { from = "/d/A.NEF", to = "/d/B.NEF", kind = "photo" } }, {
+			stat = function() return nil, "Permission denied" end,
+			rename = function()
+				stat_err_renames = stat_err_renames + 1
+				return true
+			end,
+		})
+		assert_eq(stat_err_res.ok, false, "02: stat error aborts commit")
+		assert_eq(stat_err_renames, 0, "02: rename never invoked when stat errors")
+
+		-- 03: 11+ same-second burst idempotency, deleted middle shot, and newly added shot
+		local burst_names, burst_meta, burst_existing = {}, {}, {}
+		for i = 0, 10 do
+			local name = i == 0 and "2026-05-12_181159_42.NEF" or string.format("2026-05-12_181159_42-%d.NEF", i)
+			burst_names[#burst_names + 1] = name
+			burst_meta["/burst/" .. name] =
+				{ Make = "NIKON", DateTimeOriginal = "2026:05:12 18:11:59", SubSecTimeOriginal = "42" }
+			burst_existing["/burst/" .. name] = true
+		end
+		local burst_assets = {}
+		for _, n in ipairs(burst_names) do
+			burst_assets[#burst_assets + 1] = make_asset("/burst", n, "photo", burst_names)
+		end
+		local burst_plan = rename.plan(burst_assets, burst_meta, burst_existing, config.resolve())
+		assert_eq(#burst_plan.ops, 0, "03: 11-shot burst second run emits 0 ops")
+		assert_eq(burst_plan.counts.unchanged, 11, "03: all 11 burst shots recognized unchanged")
+
+		-- Delete middle shot (-2) and add one new unrenamed shot -> existing shots untouched, new shot takes -2
+		local gap_names, gap_assets, gap_meta, gap_existing = {}, {}, {}, {}
+		for _, n in ipairs(burst_names) do
+			if n ~= "2026-05-12_181159_42-2.NEF" then
+				gap_names[#gap_names + 1] = n
+				gap_meta["/burst/" .. n] = burst_meta["/burst/" .. n]
+				gap_existing["/burst/" .. n] = true
+			end
+		end
+		gap_names[#gap_names + 1] = "DSC_9999.NEF"
+		gap_meta["/burst/DSC_9999.NEF"] =
+			{ Make = "NIKON", DateTimeOriginal = "2026:05:12 18:11:59", SubSecTimeOriginal = "42" }
+		gap_existing["/burst/DSC_9999.NEF"] = true
+		for _, n in ipairs(gap_names) do
+			gap_assets[#gap_assets + 1] = make_asset("/burst", n, "photo", gap_names)
+		end
+		local gap_plan = rename.plan(gap_assets, gap_meta, gap_existing, config.resolve())
+		assert_eq(#gap_plan.logical_ops, 1, "03: only newly added shot is renamed; existing -3..-10 stay untouched")
+		assert_eq(gap_plan.logical_ops[1].to, "/burst/2026-05-12_181159_42-2.NEF", "03: new shot fills freed -2 slot")
+
+		-- 05: Calendar validation rejects 2026-02-30 and falls back to valid CreateDate (or skips invalid clock)
+		local cal_plan = rename.plan({
+			make_asset("/cal", "BAD_DTO.NEF", "photo", { "BAD_DTO.NEF", "BAD_CLK.NEF" }),
+			make_asset("/cal", "BAD_CLK.NEF", "photo", { "BAD_DTO.NEF", "BAD_CLK.NEF" }),
+		}, {
+			["/cal/BAD_DTO.NEF"] = { DateTimeOriginal = "2026:02:30 10:00:00", CreateDate = "2026:03:01 12:34:56" },
+			["/cal/BAD_CLK.NEF"] = { DateTimeOriginal = "2026:05:12 25:61:00" },
+		}, { ["/cal/BAD_DTO.NEF"] = true, ["/cal/BAD_CLK.NEF"] = true }, config.resolve())
+		assert_eq(#cal_plan.logical_ops, 1, "05: invalid calendar date falls back; invalid clock skipped")
+		assert_eq(cal_plan.logical_ops[1].new_name, "2026-03-01_123456.NEF", "05: fell back to valid CreateDate")
+		assert_eq(cal_plan.counts.skipped, 1, "05: invalid clock skipped")
+
+		-- 08: Shared stem XMP across RAW and JPG with 1s timestamp difference is flagged ambiguous instead of stolen by JPG
+		local amb_names = { "IMG.JPG", "IMG.NEF", "IMG.xmp" }
+		local amb_plan = rename.plan({
+			make_asset("/amb", "IMG.JPG", "photo", amb_names),
+			make_asset("/amb", "IMG.NEF", "photo", amb_names),
+		}, {
+			["/amb/IMG.JPG"] = { DateTimeOriginal = "2026:05:12 18:11:59" },
+			["/amb/IMG.NEF"] = { DateTimeOriginal = "2026:05:12 18:12:00" },
+		}, { ["/amb/IMG.JPG"] = true, ["/amb/IMG.NEF"] = true, ["/amb/IMG.xmp"] = true }, config.resolve())
+		assert_eq(#amb_plan.ops, 0, "08: ambiguous shared XMP does not move either file")
+		assert_eq(amb_plan.counts.conflicts, 2, "08: both ambiguous groups reported as conflicts")
+		assert_true(
+			amb_plan.conflicts[1].reason:find("ambiguous shared sidecar", 1, true) ~= nil,
+			"08: clear conflict reason"
+		)
+
+		-- 09: Permanently blocked target terminates immediately (zero infinite temp loop)
+		local blocked_ordered, blocked_ops = rename.resolve_execution_order({
+			{ from = "/blk/A.NEF", to = "/blk/B.NEF", kind = "photo" },
+			{ from = "/blk/C.NEF", to = "/blk/A.NEF", kind = "photo" },
+		}, { ["/blk/A.NEF"] = true, ["/blk/B.NEF"] = true, ["/blk/C.NEF"] = true })
+		assert_eq(#blocked_ordered, 0, "09: blocked chain does not emit runaway temp hops")
+		assert_eq(#blocked_ops, 2, "09: returns blocked ops cleanly instead of looping")
+	end
+)
+
+test(
+	"audit 04/06/07: sidecar missing-subdir isolation, exif preview tag fallback, and direct-image cacheless preview",
+	function()
+		-- 04: Missing NKSC_PARAM (subdir_indices.NKSC_PARAM == false) must NEVER fall back to parent dir_index
+		local cfg = config.resolve()
+		local scs = sidecar.discover(
+			"/shoot",
+			"DSC_0001.NEF",
+			sidecar.active_rules(cfg),
+			sidecar.index_names({ "DSC_0001.NEF", "DSC_0001.NEF.nksc" }),
+			{ NKSC_PARAM = false }
+		)
+		assert_eq(#scs, 0, "04: parent-dir .nksc is never fabricated as NKSC_PARAM/<file>.nksc")
+
+		-- Unreadable sidecar subdir propagates error instead of pretending subdir is absent
+		local idx, idx_err = sidecar.build_dir_index("/shoot", sidecar.active_rules(cfg), function(p)
+			if p == "/shoot" then
+				return { { path = "/shoot/DSC_0001.NEF", name = "DSC_0001.NEF" } }, { "DSC_0001.NEF" }
+			end
+			return nil, "Permission denied"
+		end)
+		assert_eq(idx, nil, "04: unreadable NKSC_PARAM aborts indexing")
+		assert_true(tostring(idx_err):find("Permission denied", 1, true) ~= nil, "04: surfaces subdir permission error")
+
+		-- 06 & 07 inside strict Yazi 26.9.1 contract harness
+		with_yazi_env({
+			files = { ["/shoot/photo.jpg"] = "JPEG_BYTES", ["/shoot/raw.nef"] = "RAW_BYTES" },
+			dirs = { ["/shoot"] = true, ["/cache"] = true },
+		}, function(plugin, env)
+			-- 06: preferred_tag fails -> falls back to PreviewImage
+			local orig_cmd = _G.Command
+			local tried_tags = {}
+			_G.Command = function(bin)
+				local cmd = { _bin = bin, _args = {} }
+				function cmd:arg(a)
+					for _, x in ipairs(type(a) == "table" and a or { a }) do
+						self._args[#self._args + 1] = x
+					end
+					return self
+				end
+				function cmd:output()
+					local tag = self._args[2]
+					tried_tags[#tried_tags + 1] = tag
+					if tag == "-JpgFromRaw" then
+						return { status = { success = false, code = 1 }, stdout = "", stderr = "corrupt tag" }
+					end
+					return { status = { success = true, code = 0 }, stdout = "FALLBACK_JPEG", stderr = "" }
+				end
+				return cmd
+			end
+			local bytes, ext_err = exif.extract_preview("/shoot/raw.nef", cfg, "JpgFromRaw")
+			_G.Command = orig_cmd
+			assert_eq(ext_err, nil, "06: fallback extraction succeeds")
+			assert_eq(bytes, "FALLBACK_JPEG", "06: returned PreviewImage bytes")
+			assert_eq(table.concat(tried_tags, ","), "-JpgFromRaw,-PreviewImage", "06: tried preferred then fallback tag")
+
+			-- 07: When ya.file_cache returns nil, direct local JPEG falls back to source path; RAW reports Err
+			_G.ya.file_cache = function() return nil end
+			local jpg_job = {
+				file = { url = make_url("/shoot/photo.jpg"), name = "photo.jpg", cha = { len = 10, mtime = 1, is_dir = false } },
+				area = { x = 0, y = 0, w = 80, h = 20 },
+				skip = 0,
+				sig = 91,
+				scope = "tab-1",
+			}
+			plugin:peek(jpg_job)
+			assert_eq(env.shown_images[#env.shown_images].url, "/shoot/photo.jpg", "07: cacheless JPEG renders source URL")
+
+			local raw_job = {
+				file = { url = make_url("/shoot/raw.nef"), name = "raw.nef", cha = { len = 10, mtime = 1, is_dir = false } },
+				area = { x = 0, y = 0, w = 80, h = 20 },
+				skip = 0,
+				sig = 92,
+				scope = "tab-1",
+			}
+			plugin:peek(raw_job)
+			assert_true(env.preview_widgets[#env.preview_widgets]._is_err, "07: cacheless RAW surfaces explicit Err")
+		end)
+	end
+)
+
+test(
+	"real Linux disk integration (01 & 02): case-sensitive overwrite guard and concurrent rollback preservation",
+	function()
+		local tmp_base = os.tmpname()
+		os.remove(tmp_base)
+		assert_true(os.execute(string.format('mkdir -p "%s"', tmp_base)), "create temp test dir")
+
+		local function write_disk(path, data)
+			local f = assert(io.open(path, "wb"))
+			f:write(data)
+			f:close()
+		end
+		local function read_disk(path)
+			local f = io.open(path, "rb")
+			if not f then
+				return nil
+			end
+			local data = f:read("*a")
+			f:close()
+			return data
+		end
+		local function disk_stat(path)
+			local f = io.open(path, "rb")
+			if f then
+				f:close()
+				return "file", nil
+			end
+			return nil, nil
+		end
+
+		local ok, err = pcall(function()
+			-- 01 on real case-sensitive Linux disk: JPG -> jpg must NOT overwrite existing lowercase jpg
+			local upper = tmp_base .. "/2026-05-12_181159.JPG"
+			local lower = tmp_base .. "/2026-05-12_181159.jpg"
+			write_disk(upper, "SRC_UPPER")
+			write_disk(lower, "OTHER_LOWER")
+
+			local ops = rename.resolve_execution_order(
+				{ { from = upper, to = lower, kind = "photo" } },
+				{ [upper] = true } -- simulate stale scan missing `lower`
+			)
+			local res1 = rename.commit_ops(ops, { stat = disk_stat, rename = os.rename })
+			assert_eq(res1.ok, false, "real disk 01: refuses to overwrite existing lowercase jpg")
+			assert_eq(read_disk(upper), "SRC_UPPER", "real disk 01: upper JPG rolled back cleanly")
+			assert_eq(read_disk(lower), "OTHER_LOWER", "real disk 01: existing lowercase jpg untouched")
+
+			-- 02 on real disk: concurrent file at A during rollback must survive alongside moved A_NEW
+			local pA = tmp_base .. "/A.NEF"
+			local pA_new = tmp_base .. "/A_NEW.NEF"
+			local pB = tmp_base .. "/B.NEF"
+			local pB_new = tmp_base .. "/B_NEW.NEF"
+			write_disk(pA, "ORIG_A")
+			write_disk(pB, "ORIG_B")
+			local step = 0
+			local res2 = rename.commit_ops({
+				{ from = pA, to = pA_new, kind = "photo" },
+				{ from = pB, to = pB_new, kind = "photo" },
+			}, {
+				stat = disk_stat,
+				rename = function(a, b)
+					step = step + 1
+					if step == 1 then
+						local rok, rerr = os.rename(a, b)
+						write_disk(pA, "CONCURRENT_NEW_A")
+						return rok, rerr
+					elseif step == 2 then
+						return nil, "simulated EIO"
+					end
+					return os.rename(a, b)
+				end,
+			})
+			assert_eq(res2.ok, false, "real disk 02: aborted on step 2")
+			assert_eq(res2.rollback_failed, 1, "real disk 02: rollback refusal counted")
+			assert_eq(read_disk(pA), "CONCURRENT_NEW_A", "real disk 02: concurrent new file at A preserved")
+			assert_eq(read_disk(pA_new), "ORIG_A", "real disk 02: moved original A preserved at A_NEW")
+		end)
+
+		os.execute(string.format('rm -rf "%s"', tmp_base))
+		if not ok then
+			error(err, 0)
+		end
+	end
+)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
 	os.exit(1)
