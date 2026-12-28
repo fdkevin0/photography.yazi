@@ -1,6 +1,7 @@
 -- Previewer, Preloader, and Spotter logic with EXIF/NKSC formatting, responsive layout, and unified zoom rendering.
 local config = require(".config")
 local cache = require(".cache")
+local exif = require(".exif")
 local zoom = require(".zoom")
 local util = require(".util")
 local nksc = require(".nksc")
@@ -288,13 +289,20 @@ function M.peek(job, cfg, view_state)
 	local placeholder = cfg.preview.placeholder
 	local start = os.clock()
 	local cache_url = cache.file_cache_for(job.file)
-	if not cache_url then
-		return
-	end
-
-	local ok, err, meta = cache.ensure_preview(job, cache_url, cfg)
-	if not ok then
-		return ya.preview_widget(job, err or Err("Failed to generate preview"))
+	local img_url, meta
+	if cache_url then
+		local ok, err
+		ok, err, meta = cache.ensure_preview(job, cache_url, cfg)
+		if not ok then
+			return ya.preview_widget(job, err or Err("Failed to generate preview"))
+		end
+		img_url = cache_url
+	else
+		local local_path = util.local_path(job.file.url)
+		if not (local_path and exif.is_direct_image(local_path, cfg)) then
+			return ya.preview_widget(job, Err("Preview cache unavailable for this file"))
+		end
+		img_url = Url(local_path)
 	end
 
 	local has_exif = M.has_displayable_meta(meta)
@@ -316,7 +324,7 @@ function M.peek(job, cfg, view_state)
 	end
 
 	-- Active zoom and Lightbox browsing skip image_delay for snappy inspection.
-	if zoom_level ~= 0 then
+	if zoom_level ~= 0 and cache_url then
 		local scale = zoom.scale_for(zoom_level, cfg.zoom.step)
 		local zoom_rows, zoom_layout = layout_for(scale)
 		local zoom_url, zoom_err = zoom.prepare(job.file, cache_url, zoom_layout.img, zoom_level, cfg)
@@ -329,7 +337,7 @@ function M.peek(job, cfg, view_state)
 	end
 
 	local rows, layout = layout_for(nil)
-	render_view(job, cache_url, layout, meta, rows, view_state, nil, cfg)
+	render_view(job, img_url, layout, meta, rows, view_state, nil, cfg)
 end
 
 function M.preload(job, cfg)
