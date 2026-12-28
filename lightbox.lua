@@ -1,5 +1,8 @@
 -- Fullscreen Lightbox HUD modal controller for photography workflows (Yazi >= 26.9.1).
 -- Owns Lightbox session state (HUD mode, filmstrip layout, key dispatch) while main.lua supplies thin ya.sync bridges.
+local nksc = require(".nksc")
+local util = require(".util")
+
 local M = {}
 
 local HUD_CYCLE = {
@@ -18,6 +21,14 @@ M.KEYS = {
 	{ on = "<Up>", desc = "Previous photo", action = "prev" },
 	{ on = "<Left>", desc = "Previous photo", action = "prev" },
 	{ on = "h", desc = "Previous photo", action = "prev" },
+	{ on = "1", desc = "Rate 1 star (NKSC)", action = "rate", value = 1, help = true },
+	{ on = "2", desc = "Rate 2 stars (NKSC)", action = "rate", value = 2, help = true },
+	{ on = "3", desc = "Rate 3 stars (NKSC)", action = "rate", value = 3, help = true },
+	{ on = "4", desc = "Rate 4 stars (NKSC)", action = "rate", value = 4, help = true },
+	{ on = "5", desc = "Rate 5 stars (NKSC)", action = "rate", value = 5, help = true },
+	{ on = "0", desc = "Clear rating (NKSC)", action = "rate", value = 0, help = true },
+	{ on = "x", desc = "Mark rejected (NKSC)", action = "rate", value = -1, help = true },
+	{ on = "c", desc = "Set color label 0-9 (NKSC)", action = "label", help = true },
 	{ on = "+", desc = "Zoom in", action = "zoom_in", help = true },
 	{ on = "=", desc = "Zoom in", action = "zoom_in" },
 	{ on = "-", desc = "Zoom out", action = "zoom_out", help = true },
@@ -52,14 +63,42 @@ local function refresh_peek(url)
 	end
 end
 
+local function apply_mark(changes, cfg, bridge)
+	local url = bridge.current_url()
+	local path = util.local_path(url)
+	if not path then
+		ya.notify {
+			title = "Photography NKSC",
+			content = "Cannot write NKSC sidecar for non-local file.",
+			level = "warn",
+			timeout = 4,
+		}
+		return
+	end
+	local ok_mark, err = nksc.write(path, changes, cfg)
+	if not ok_mark then
+		ya.notify { title = "Photography NKSC", content = tostring(err), level = "warn", timeout = 4 }
+		return
+	end
+	refresh_peek(url)
+end
+
 -- Execute a single Lightbox action. Returns false when Lightbox should exit, true otherwise.
-local function dispatch(action, session, cfg, bridge)
+local function dispatch(item, session, cfg, bridge)
+	local action = item.action
 	if action == "quit" then
 		return false
 	elseif action == "next" then
 		ya.emit("arrow", { 1 })
 	elseif action == "prev" then
 		ya.emit("arrow", { -1 })
+	elseif action == "rate" then
+		apply_mark({ rating = item.value }, cfg, bridge)
+	elseif action == "label" then
+		local label = nksc.pick_label(cfg)
+		if label ~= nil then
+			apply_mark({ label = label }, cfg, bridge)
+		end
 	elseif action == "zoom_in" then
 		refresh_peek(bridge.step_zoom(1, cfg.zoom.min_level, cfg.zoom.max_level))
 	elseif action == "zoom_out" then
@@ -82,7 +121,7 @@ local function dispatch(action, session, cfg, bridge)
 		local chosen_idx = ya.which { cands = HELP_CANDS, silent = false }
 		local chosen = chosen_idx and HELP_CANDS[chosen_idx]
 		if chosen then
-			return dispatch(chosen.action, session, cfg, bridge)
+			return dispatch(chosen, session, cfg, bridge)
 		end
 	end
 	return true
@@ -114,7 +153,7 @@ function M.run(cfg, bridge)
 		while true do
 			local idx = ya.which { cands = M.KEYS, silent = true }
 			local chosen = idx and M.KEYS[idx]
-			if chosen and not dispatch(chosen.action, session, cfg, bridge) then
+			if chosen and not dispatch(chosen, session, cfg, bridge) then
 				break
 			end
 		end

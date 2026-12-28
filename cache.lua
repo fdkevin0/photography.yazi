@@ -16,13 +16,7 @@ local function zoom_url(cache_url) return Url(tostring(cache_url) .. ".zoom.webp
 function M.file_cache_for(file) return file and ya.file_cache { file = file, skip = 0 } or nil end
 
 local function read_meta(cache_url)
-	-- Yazi 26.9.1 exposes fs.write but not fs.read; read the small cached JSON via io.open.
-	local f = io.open(tostring(meta_url(cache_url)), "r")
-	if not f then
-		return nil
-	end
-	local raw = f:read("*a")
-	f:close()
+	local raw = util.read_file(tostring(meta_url(cache_url)), "r")
 	if not raw or raw == "" then
 		return nil
 	end
@@ -34,29 +28,6 @@ local function read_meta(cache_url)
 	return decoded.exif
 end
 
-local function commit_temp(tmp, target)
-	local ok, err = fs.rename(tmp, target)
-	if not ok then
-		fs.remove("file", tmp)
-		return false, err
-	end
-	return true, nil
-end
-
--- Atomically produce and commit `target` via a unique sibling temp file, cleaning up on any failure.
-local function atomic_replace(target, tmp_hint, producer)
-	local tmp, err = fs.unique("file", Url(tmp_hint))
-	if not tmp then
-		return false, "Failed to allocate temp file: " .. tostring(err)
-	end
-	local ok, prod_err = producer(tmp)
-	if not ok then
-		fs.remove("file", tmp)
-		return false, prod_err
-	end
-	return commit_temp(tmp, target)
-end
-
 -- Atomically write versioned metadata JSON using a unique temp file + fs.rename.
 local function write_meta(cache_url, meta)
 	local payload, err = ya.json_encode({ v = SCHEMA_VERSION, exif = meta or {} })
@@ -65,7 +36,7 @@ local function write_meta(cache_url, meta)
 		return false, err
 	end
 	local target = meta_url(cache_url)
-	local ok, write_err = atomic_replace(
+	local ok, write_err = util.atomic_replace(
 		target,
 		tostring(target) .. ".tmp",
 		function(tmp) return fs.write(tmp, payload .. "\n") end
@@ -201,7 +172,7 @@ function M.ensure_full_jpeg(file, cache_url, cfg)
 		return nil, err or "No embedded JPEG preview found"
 	end
 
-	local ok, commit_err = commit_temp(tmp, full)
+	local ok, commit_err = util.commit_temp(tmp, full)
 	if not ok then
 		return nil, "Failed to persist full-res preview: " .. tostring(commit_err)
 	end
@@ -212,7 +183,7 @@ end
 -- Atomically write a zoomed preview image into the persistent `<cache_url>.zoom.webp` slot.
 function M.write_zoom(cache_url, producer)
 	local zoom_slot = zoom_url(cache_url)
-	local ok, err = atomic_replace(zoom_slot, tostring(cache_url) .. ".zoom.tmp.webp", producer)
+	local ok, err = util.atomic_replace(zoom_slot, tostring(cache_url) .. ".zoom.tmp.webp", producer)
 	return ok and zoom_slot or nil, err
 end
 

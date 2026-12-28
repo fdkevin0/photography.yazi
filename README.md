@@ -14,8 +14,13 @@ A unified [Yazi](https://yazi-rs.github.io) plugin for photography workflows: fa
   - Shows extended shooting metadata (EV, exposure program, metering mode, white balance, color space, shutter count, etc.) alongside standard file info
 - **Fullscreen Lightbox HUD (`plugin photography -- view`)**
   - Single-key entry into a dedicated fullscreen photo inspection mode (`rt.mgr.ratio = { 0, 0, 1 }`) with its own conflict-free single-key loop (`Layer::Which` silent capture) — no need to bind a dozen chords in `keymap.toml`
-  - Top status HUD (`[pos/total]`, selection dot `●`, filename, compact camera/lens/exposure/ISO, zoom scale) + bottom key-hint bar, with 3 HUD modes (`compact` / `full` EXIF / `clean` photo-only) cycled via `i`
-  - Instant fullscreen ↔ filmstrip (`{ 0, 1, 5 }`) layout toggle (`f`), RAW-aware zoom (`+`/`-`/`z`), photo selection (`Space`), interactive key help (`?`), and guaranteed layout restoration on exit (`q`/`Esc`) or error
+  - Top status HUD (`[pos/total]`, selection dot `●`, filename, NKSC rating/color label, compact camera/lens/exposure/ISO, zoom scale) + bottom key-hint bar, with 3 HUD modes (`compact` / `full` EXIF / `clean` photo-only) cycled via `i`
+  - Instant fullscreen ↔ filmstrip (`{ 0, 1, 5 }`) layout toggle (`f`), single-key NKSC rating (`1`–`5`, `0`, `x`) and `0–9` color label picker (`c`), RAW-aware zoom (`+`/`-`/`z`), photo selection (`Space`), interactive key help (`?`), and guaranteed layout restoration on exit (`q`/`Esc`) or error
+- **Native Nikon `.nksc` Rating & Color Labels (`plugin photography -- mark` & Lightbox)**
+  - Pure-Lua `<1ms` reader and byte-preserving surgical patcher for Nikon NX Studio `NKSC_PARAM/<file>.nksc` sidecars (zero subprocesses, full interoperability with NX Studio)
+  - Synchronizes both outer `<nine:Rating>` / `<nine:Label>` and embedded Base64 `<ast:XMLPackets>` (`<xmp:Rating>`, `<xmp:Label>`, and existing `<MicrosoftPhoto:Rating>`) while keeping `<nine:NineEdits>`, `<nine:Trim>`, GPS, and IPTC data byte-for-byte intact
+  - Supports star ratings `1–5`, clear `0`, rejected `-1`, and photo color labels `0–9` (customizable label names via `nksc.labels`), written atomically via temp file + rename
+  - Automatically displays active ratings and labels in Lightbox HUD, 3-pane preview, and `Tab` Spotter without adding blank rows to unrated photos
 - **RAW-Aware Focus-Check Zoom (`plugin photography -- zoom`)**
   - Zooms into the center of RAW and JPEG photos (`+` / `-` / `0`) using cached full-resolution embedded JPEGs without invoking ImageMagick on raw sensor files, while preserving the bottom EXIF panel
 - **Transactional Batch Rename (`plugin photography -- rename`)**
@@ -82,23 +87,23 @@ prepend_spotters = [
 
 ### 2. `~/.config/yazi/keymap.toml`
 
-The recommended setup only needs **two** bindings — one to enter Fullscreen Lightbox HUD (which provides single-key navigation, zoom, selection, and HUD toggles inside) and one for the photography action menu:
+The recommended setup only needs **two** bindings — one to enter Fullscreen Lightbox HUD (which provides single-key navigation, rating/labeling, zoom, selection, and HUD toggles inside) and one for the photography action menu:
 
 ```toml
-# Enter Fullscreen Lightbox HUD (j/k, +/-/z, Space, i, f, ?, q/Esc inside)
+# Enter Fullscreen Lightbox HUD (j/k, 1-5/0/x, c, +/-/z, Space, i, f, ?, q/Esc inside)
 [[mgr.prepend_keymap]]
 on   = "P"
 run  = "plugin photography -- view"
 desc = "Open Photography Lightbox HUD"
 
-# Interactive photography action menu (lightbox / rename / date-group / dry-run / zoom)
+# Interactive photography action menu (lightbox / mark / rename / date-group / dry-run / zoom)
 [[mgr.prepend_keymap]]
 on   = [ "<C-p>", "p" ]
 run  = "plugin photography"
 desc = "Photography menu"
 ```
 
-Optional direct batch-rename bindings:
+Optional direct batch-rename or batch-mark bindings:
 
 ```toml
 [[mgr.prepend_keymap]]
@@ -110,6 +115,11 @@ desc = "Smart rename photos, videos & sidecars"
 on   = [ "<C-p>", "g" ]
 run  = "plugin photography -- rename --group"
 desc = "Rename & group into date folders"
+
+# Rate or label hovered photo (or all selected photos) directly:
+#   plugin photography -- mark --rating=5
+#   plugin photography -- mark --label=1
+#   plugin photography -- mark --rating=-1 --label=0
 ```
 
 #### Lightbox HUD Keybindings (`plugin photography -- view`)
@@ -118,6 +128,8 @@ desc = "Rename & group into date folders"
 | :--- | :--- |
 | `j` / `↓` / `→` / `l` | Next photo |
 | `k` / `↑` / `←` / `h` | Previous photo |
+| `1` – `5` / `0` / `x` | Rate 1–5 stars / Clear rating / Mark rejected (`-1`) in `.nksc` |
+| `c` | Open `0–9` color label picker (`0` Clear, `1` Red … `9` Pink) in `.nksc` |
 | `+` / `=` / `-` / `z` | Zoom in / Zoom out / Reset zoom |
 | `Space` | Toggle Yazi selection (`●` indicator in HUD) |
 | `i` | Cycle HUD mode (`compact` → `full` EXIF → `clean` photo-only) |
@@ -138,7 +150,7 @@ require("photography"):setup {
         placeholder = "—",
         gps_format = "%+.5f",
         fields = {
-            "make", "model", "lens", "shutter", "aperture",
+            "rating", "label", "make", "model", "lens", "shutter", "aperture",
             "iso", "focal", "size", "date", "gps",
         },
     },
@@ -156,6 +168,12 @@ require("photography"):setup {
         fullscreen_ratio = { 0, 0, 1 },
         filmstrip_ratio = { 0, 1, 5 },
         reset_zoom_on_exit = true,
+    },
+    nksc = {
+        labels = {
+            "Red", "Orange", "Yellow", "Green", "Cyan",
+            "Blue", "Purple", "Magenta", "Pink",
+        },
     },
     rename = {
         date_format = "%Y-%m-%d_%H%M%S",
@@ -183,10 +201,11 @@ require("photography"):setup {
 | `util.lua` | Pure path utilities and structured async Command runner |
 | `config.lua` | Sendable-safe default configuration and deep-merge resolver |
 | `exif.lua` | Single-pass ExifTool probe, chunked batch rename scan, preview extraction, and safe orientation check |
+| `nksc.lua` | Pure-Lua Nikon `.nksc` Base64/XML codec, byte-preserving surgical patcher, atomic writer, and `mark` CLI |
 | `cache.lua` | Concurrency-safe temp files, atomic versioned `.meta` persistence, and decoupled image/EXIF caching |
-| `preview.lua` | Unified Previewer, Preloader, Lightbox HUD overlays, responsive EXIF panel, and `Tab` Spotter |
+| `preview.lua` | Unified Previewer, Preloader, Lightbox HUD overlays, responsive EXIF/NKSC panel, and `Tab` Spotter |
 | `zoom.lua` | Pure orientation-aware geometry and center-crop focus-check generator over cached full-res embedded JPEGs |
-| `lightbox.lua` | Fullscreen Lightbox HUD modal controller (`Layer::Which` silent key loop, filmstrip/HUD state, safe cleanup) |
+| `lightbox.lua` | Fullscreen Lightbox HUD modal controller (`Layer::Which` silent key loop, NKSC rating/label, safe cleanup) |
 | `sidecar.lua` | Declarative sidecar discovery and linked target mapping (`sidecar_defs`) |
 | `rename.lua` | Pure deterministic rename planner (collision/cycle/date-folder resolution) + transactional `ya.confirm` executor |
 

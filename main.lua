@@ -92,12 +92,13 @@ local lightbox_exit = ya.sync(function(state, reset_zoom)
 	end
 end)
 
-local get_rename_scope = ya.sync(function()
+local get_action_scope = ya.sync(function()
 	local tab = cx.active
 	if not tab then
 		return nil
 	end
 	local cwd = tab.current.cwd
+	local hovered = tab.current.hovered
 	local selected, skipped_nonlocal, has_selected = {}, 0, false
 	for _, f in pairs(tab.selected) do
 		has_selected = true
@@ -110,11 +111,16 @@ local get_rename_scope = ya.sync(function()
 			end
 		end
 	end
+	local hovered_local = hovered
+		and not hovered.cha.is_dir
+		and (hovered.url.spec.is_regular or hovered.url.spec.is_search)
 	return {
 		cwd = cwd.spec.is_regular and tostring(cwd.path) or nil,
 		selected = selected,
 		skipped_nonlocal = skipped_nonlocal,
 		has_selected = has_selected,
+		hovered_path = hovered_local and tostring(hovered.url.path) or nil,
+		hovered_nonlocal = (hovered and not hovered.cha.is_dir and not hovered_local) == true,
 	}
 end)
 
@@ -122,6 +128,7 @@ local function resolve_cfg() return require(".config").resolve(get_opts()) end
 
 local MENU_ACTIONS = {
 	{ on = "l", desc = "Open fullscreen Lightbox HUD", sub = "view", args = { "view" } },
+	{ on = "m", desc = "Rate / label photo(s) (NKSC)", sub = "mark", args = { "mark" } },
 	{ on = "r", desc = "Smart rename (photos, videos & sidecars)", sub = "rename", args = { "rename" } },
 	{ on = "g", desc = "Rename & group into date folders", sub = "rename", args = { "rename", group = true } },
 	{ on = "d", desc = "Dry-run rename preview", sub = "rename", args = { "rename", ["dry-run"] = true } },
@@ -173,8 +180,10 @@ function M:entry(job)
 	local cfg = resolve_cfg()
 	if sub == "view" then
 		return require(".lightbox").run(cfg, LIGHTBOX_BRIDGE)
+	elseif sub == "mark" then
+		return require(".nksc").run(args, cfg, get_action_scope)
 	elseif sub == "rename" then
-		return require(".rename").run(args, cfg, get_rename_scope)
+		return require(".rename").run(args, cfg, get_action_scope)
 	elseif sub == "zoom" then
 		local delta = tonumber(args[2]) or 0
 		local st = update_zoom(delta, cfg.zoom.min_level, cfg.zoom.max_level)
@@ -184,7 +193,7 @@ function M:entry(job)
 	else
 		ya.notify {
 			title = "Photography",
-			content = "Unknown subcommand: " .. tostring(sub) .. " (expected `view`, `rename`, or `zoom`)",
+			content = "Unknown subcommand: " .. tostring(sub) .. " (expected `view`, `mark`, `rename`, or `zoom`)",
 			level = "warn",
 			timeout = 4,
 		}
